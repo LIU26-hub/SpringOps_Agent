@@ -1,0 +1,24 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# --- 密钥：绝对不许进版本库（文档 12.1 秘密保护）---
+.env
+.env.local
+*.pem
+*.key
+
+# --- 运行时产物 ---
+logs/
+*.log
+.tmp_*
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
