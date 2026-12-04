@@ -1,0 +1,32 @@
+# =====================================================================
+# 换行与文件类型契约
+#
+# 优先级：本文件 > 各人机器上的 core.autocrlf
+# 意义：把"用什么换行符"从个人偏好变成项目规则，
+#       任何协作者（或未来的你）clone 下来都是同一套行为。
+# =====================================================================
+
+# 默认规则：让 git 自己判断是不是文本文件；
+# 判断为文本则仓库内存 LF，检出到工作区也保持 LF（不再转成 CRLF）
+* text=auto eol=lf
+
+# 二进制文件：禁止做任何文本/换行处理。
+# 不显式标出来的风险：git 可能对"看起来像文本"的二进制强行转换，直接损坏文件。
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary
+*.pdf  binary
+*.docx binary
+*.xlsx binary
+*.xlsb binary
+*.zip  binary
+*.gz   binary
+*.woff binary
+*.woff2 binary
+
+# 第 6 周写 Docker / 容器启动脚本时必须保持 LF，
+# 否则 Linux 里会报 "bash\r: bad interpreter"
+*.sh   text eol=lf
