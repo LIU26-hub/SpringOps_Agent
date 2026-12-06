@@ -1,4 +1,4 @@
-"""第 3c 步：让 Agent 自己跑完一次调查，并把每一轮打印出来。
+"""第 3 周第 1 步：把日志工具也交给模型，让它自己决定查哪个、查几次。
 
 跑法：  python scripts\\step4_run_loop.py
 """
@@ -13,6 +13,7 @@ from app.agent.loop import AgentLoop
 from app.harness.budget import ExecutionBudget
 from app.harness.tool_registry import ToolRegistry
 from app.tools.base import MockMetricsTool
+from app.tools.mock_log_tool import MockLogTool
 
 load_dotenv()
 
@@ -27,10 +28,25 @@ DATASET = {
     ("order-service", "pod_restart"): [{"ts": "10:07", "value": 3}],
 }
 
+# 这三条日志是故意编排的，时间点必须和上面的指标对得上：
+#   10:07 重启       -> pod_restart=3 发生在一模一样的时刻
+#   10:08 连不上 Redis -> error_rate 正是从 10:08 开始跳（0.006 -> 0.091）
+#   10:09 慢查询     -> 干扰项。p95 延迟 180->210 几乎没涨，说明它不是元凶
+LOGS = {
+    "order-service": [
+        {"ts": "10:07", "level": "ERROR",
+         "message": "java.lang.NullPointerException at OrderController.java:88"},
+        {"ts": "10:08", "level": "ERROR",
+         "message": "Unable to connect to redis://10.0.0.5:6379: Connection refused"},
+        {"ts": "10:09", "level": "WARN", "message": "slow query took 1.9s"},
+    ],
+}
+
 
 async def main() -> None:
     registry = ToolRegistry()
     registry.register(MockMetricsTool(dataset=DATASET))
+    registry.register(MockLogTool(dataset=LOGS))
 
     loop = AgentLoop(
         client=LLMClient.from_env(),
