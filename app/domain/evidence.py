@@ -36,6 +36,24 @@ class Stance(str, Enum):
 
 
 @dataclass(frozen=True)
+class Claim:
+    """一句可被判真伪的说法，带编号。
+
+    为什么要把一句话单独建对象、还给它编号？
+    因为证据和结论之间原来靠**文本相等**关联：
+        ev.claim == finding.claim
+    模型下一轮写「根因是 Redis 连不上」，只差三个字，关联就断了 ——
+    报告会被判"这个说法没被检验过"，拒得莫名其妙，模型也不知道怎么改。
+
+    Java 里你早懂这件事：**外键用 ID，别用姓名**，有人改个名 join 就断了。
+    说法的文字只是给人看的标签，关系本身要挂在编号上。
+    """
+
+    claim_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class Evidence:
     """一条证据 = 一个观察 + 它针对的说法 + 立场。
 
@@ -61,8 +79,12 @@ class Evidence:
     ❌ "10:08 Redis 挂了导致报错" —— 这是结论，不是观察，它该出现在报告里而不是这里
     """
 
-    claim: str
-    """这条证据在检验哪句说法。写成一句可被判真伪的话。"""
+    claim_id: str
+    """这条证据在检验哪个 Claim。
+
+    注意措辞变了：以前这个字段是说法的原文，现在是它的编号。
+    同一句 observation 指向不同 claim_id，就是不同的 Evidence。
+    """
 
     stance: Stance
     """相对于上面那句 claim，这条证据是支持还是反驳。"""
