@@ -28,6 +28,9 @@ dev = [
 pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# 显式声明，不靠默认值。不写的话每次跑测试都会刷一条 DeprecationWarning，
+# 而当真正有价值的警告出现时，你已经看不见它了 —— 警告噪音的成本是漏掉真问题。
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.setuptools.packages.find]
 include = ["app*"]

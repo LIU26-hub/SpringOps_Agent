@@ -116,7 +116,7 @@ def main() -> int:
             return 0
 
         # ---------- [3] 把 assistant 消息原样回填 ----------
-        # 必须原样带回去，不能只留 content：tool_calls 缺失时，
+        # 必须原样带回去，不能只留 content：tool_calls 缺失时，就无法在提交的数组里往回找那条带 tool_calls 的 assistant 消息
         # 下一条 role="tool" 会被服务端拒绝（400）。
         messages.append({"role": "assistant", "content": msg1.get("content"),
                         "tool_calls": msg1["tool_calls"]})
