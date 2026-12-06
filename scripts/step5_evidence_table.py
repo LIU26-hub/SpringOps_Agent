@@ -63,6 +63,13 @@ rows = [
         claim="根因是 Redis 不可达",
         stance=Stance.SUPPORTS,
     ),
+    Evidence(
+    evidence_id="E7",
+    source="query_logs",
+    observation="10:09 WARN slow query took 1.9s",
+    claim="根因是数据库慢查询（1.9s）拖垮了请求",   # 和 E2 用同一句，一字别改
+    stance=Stance.SUPPORTS,
+)
 ]
 
 
