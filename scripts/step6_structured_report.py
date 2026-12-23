@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from app.agent.investigator import Investigator
 from app.agent.llm_client import LLMClient
 from app.harness.budget import ExecutionBudget
+from app.harness.policy_engine import PolicyEngine
 from app.harness.tool_registry import ToolRegistry
 from app.tools.base import MockMetricsTool
 from app.tools.mock_log_tool import MockLogTool
@@ -32,6 +33,7 @@ async def main() -> None:
         registry=registry,
         budget=ExecutionBudget(max_rounds=8, max_tool_calls=20, max_calls_per_tool=5),
         max_continuations=1,
+        policy=PolicyEngine.of("query_metrics", "query_logs"),   # 任务级权限：只放开这两个工具
     )
     result = await investigator.run("order-service 最近 10 分钟 5xx 升高，帮我看看是什么情况。")
 
@@ -71,6 +73,10 @@ async def main() -> None:
             print(f"        取舍：{f.rationale}")
     if report.open_claim_ids:
         print(f"  仍待定：{list(report.open_claim_ids)}")
+
+    print(f"\n执行记录（共 {len(result.execution_records)} 条）：")
+    for r in result.execution_records:
+        print(f"  {r.execution_id}  {r.tool_name:<14} {r.status.value:<10} {r.duration_ms}ms")
 
 
 if __name__ == "__main__":

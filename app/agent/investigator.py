@@ -28,6 +28,8 @@ from app.agent.loop import AgentLoop
 from app.domain.evidence import Claim, Evidence, Stance
 from app.domain.report import Confidence, Finding, Report, Verdict, validate
 from app.harness.budget import ExecutionBudget
+from app.harness.execution_manager import ExecutionRecord
+from app.harness.policy_engine import PolicyEngine
 from app.harness.tool_registry import ToolRegistry
 
 CLAIMS_PROMPT = (
@@ -91,6 +93,9 @@ class InvestigationResult:
     open_history: list[tuple[str, ...]] = field(default_factory=list)
     """每份通过校验的报告里还剩哪些待定说法，按发生顺序；最后一项是最终报告的。"""
 
+    execution_records: list[ExecutionRecord] = field(default_factory=list)
+    """整次调查（含续跑）每一次工具调用的执行记录。"""
+
 
 def _strip_fence(text: str) -> str:
     t = text.strip()
@@ -109,6 +114,8 @@ class Investigator:
     max_repairs: int = 2
     max_continuations: int = 1
     """最多续跑几轮。续跑和重写共用同一个 budget：一个任务一本账。"""
+    policy: PolicyEngine | None = None
+    """任务允许调用哪些工具、单次调用最多等多久。不传就默认放开注册表里全部工具。"""
 
     async def run(self, question: str, service: str = "order-service") -> InvestigationResult:
         claims = await self._collect_claims(question)
@@ -119,7 +126,8 @@ class Investigator:
                 rounds=self.budget.rounds, total_tokens=self.budget.tokens,
             )
 
-        loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget)
+        loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget,
+                         policy=self.policy)
         outcome = await loop.investigate(question, system_extra=self._rules(claims))
 
         repairs = 0                 # 总共改了几次报告
@@ -133,7 +141,7 @@ class Investigator:
             return InvestigationResult(
                 report, claims, errors, repairs, stopped_by,
                 outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
-                continuations, open_history,
+                continuations, open_history, outcome.execution_records,
             )
 
         while True:

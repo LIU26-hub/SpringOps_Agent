@@ -27,6 +27,23 @@ class ToolStatus(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class ExecutionStatus(str, Enum):
+    """一次工具执行记录（ExecutionRecord）的状态，对应文档 10.3 / 10.4。
+
+    和 ToolStatus 大部分值相同，但多一个 RUNNING：
+    记录是**执行之前**就建好的，执行途中进程崩了，恢复时能看到一条停在 RUNNING 的记录 ——
+    "UNKNOWN 结果"不是凭空猜的，它就是由这条停在 RUNNING 的记录来的。
+    """
+
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    TIMEOUT = "TIMEOUT"
+    DENIED = "DENIED"
+    NO_DATA = "NO_DATA"
+    UNKNOWN = "UNKNOWN"
+
+
 class ErrorCode(str, Enum):
     """错误码。对应文档 11.4 的表 —— 关键信息是「是否可重试」。"""
 

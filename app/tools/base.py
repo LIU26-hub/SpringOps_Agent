@@ -23,7 +23,7 @@ class ToolResult:
     为什么不让 execute 直接返回原始数据？三个理由：
     1. 模型需要知道"这次是查不到数据"还是"查询失败"——语义完全不同，
        前者该换指标名，后者该重试。裸数据表达不了这件事。
-    2. 第 4 周的 ExecutionManager 要落库存档，需要统一的字段口径。
+    2. ExecutionManager 要记执行记录，需要统一的字段口径。
     3. safe_summary 存在的意义：日志内容、异常堆栈可能带 token、手机号。
        文档 12.3 要求进模型前先脱敏，这个字段就是脱敏发生的口子。
     """
@@ -34,7 +34,7 @@ class ToolResult:
     message: str | None = None
     safe_summary: str | None = None
 
-    # 下面两个不由工具自己填，留给第 4 周的 ExecutionManager 盖章。
+    # 下面两个不由工具自己填，由 ExecutionManager 在执行后盖章。
     # 这是刻意的职责分离：工具不知道自己被记了哪条账，
     # 所以它也无法通过伪造 id 来让某条结论"看起来有证据"。
     execution_id: str | None = None
@@ -61,7 +61,7 @@ class AgentTool(ABC):
     铁律（文档 7.2 表格的 Tool 行）：
       工具负责「封装单一外部能力、输入输出规范化」；
       工具**不应该**负责「自行决定是否允许当前用户执行」。
-    所以这里没有任何权限判断代码。权限在 PolicyEngine 里，那是第 4 周。
+    所以这里没有任何权限判断代码。权限在 PolicyEngine 里（app/harness/policy_engine.py）。
     """
 
     name: str = ""
