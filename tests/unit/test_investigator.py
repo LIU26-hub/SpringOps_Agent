@@ -1,0 +1,180 @@
+"""三段式调查的离线测试。
+
+用脚本化假客户端代替真模型：它按顺序吐出预设的回复，
+并且能断言"模型实际看到了什么" —— 真模型脚本做不到这一点。
+"""
+
+import json
+
+from app.agent.investigator import Investigator, _strip_fence
+from app.agent.llm_client import LLMResponse, ToolCall
+from app.harness.budget import ExecutionBudget
+from app.harness.tool_registry import ToolRegistry
+from app.tools.mock_log_tool import MockLogTool
+
+CLAIMS_JSON = json.dumps(
+    {"claims": ["根因是 Redis 不可达", "根因是慢查询拖垮了请求"]}, ensure_ascii=False
+)
+
+GOOD_REPORT = {
+    "evidence": [
+        {"evidence_id": "E1", "source": "query_logs",
+         "observation": "10:08 connection refused to redis:6379",
+         "claim_id": "C1", "stance": "supports"},
+        {"evidence_id": "E2", "source": "query_metrics",
+         "observation": "p95_latency_ms 180 -> 210",
+         "claim_id": "C2", "stance": "refutes"},
+        {"evidence_id": "E3", "source": "query_logs",
+         "observation": "10:09 slow query took 1.9s",
+         "claim_id": "C2", "stance": "supports"},
+    ],
+    "findings": [
+        {"claim_id": "C1", "evidence_ids": ["E1"], "confidence": "medium", "rationale": ""},
+        {"claim_id": "C2", "evidence_ids": ["E3", "E2"], "confidence": "low",
+         "rationale": "p95 没涨说明慢查询不是主因"},
+    ],
+    "root_cause_id": "C1",
+    "open_claim_ids": [],
+}
+
+
+def text(content: str) -> LLMResponse:
+    return LLMResponse(content=content, tool_calls=[], finish_reason="stop",
+                       model="fake", usage={"total_tokens": 50},
+                       raw_message={"role": "assistant", "content": content})
+
+
+def tool_call(name: str, arguments: dict) -> LLMResponse:
+    args = json.dumps(arguments, ensure_ascii=False)
+    return LLMResponse(
+        content="", tool_calls=[ToolCall(id="call_1", name=name, arguments=args)],
+        finish_reason="tool_calls", model="fake", usage={"total_tokens": 50},
+        raw_message={"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": name, "arguments": args},
+        }]},
+    )
+
+
+class ScriptedClient:
+    """按脚本一条条吐出回复；每次调用都记下模型当时看到的 messages 快照。"""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._responses = list(responses)
+        self.seen: list[tuple[list, object]] = []
+
+    async def complete(self, messages, tools=None) -> LLMResponse:
+        self.seen.append((list(messages), tools))
+        if not self._responses:
+            raise AssertionError("脚本已用完，模型不应再被调用（说明多花了一次钱）")
+        return self._responses.pop(0)
+
+
+def make_investigator(responses, **budget) -> tuple[Investigator, ScriptedClient]:
+    reg = ToolRegistry()
+    reg.register(MockLogTool(dataset={"order-service": [
+        {"ts": "10:08", "level": "ERROR", "message": "connection refused to redis:6379"},
+    ]}))
+    client = ScriptedClient(responses)
+    limits = {"max_rounds": 10, "max_tool_calls": 100, "max_calls_per_tool": 100,
+              "max_total_tokens": 10 ** 9}
+    limits.update(budget)
+    inv = Investigator(client=client, registry=reg, budget=ExecutionBudget(**limits))
+    return inv, client
+
+
+async def test_valid_report_passes_without_any_repair():
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),                                   # 第 1 段：列候选说法
+        tool_call("query_logs", {"service": "order-service"}),  # 第 2 段：调工具
+        text(json.dumps(GOOD_REPORT, ensure_ascii=False)),    # 第 3 段：交报告
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "validated"
+    assert result.repairs == 0
+    assert result.report is not None
+    assert result.report.root_cause_id == "C1"
+    assert [c.claim_id for c in result.claims] == ["C1", "C2"]
+    # 第 1 段不给工具（不许先查再编清单），第 2 段才给
+    assert client.seen[0][1] is None
+    assert client.seen[1][1] is not None
+
+
+async def test_non_json_answer_is_fed_back_and_repaired():
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text("我检查了一下，根因应该是 Redis 连不上。"),        # 不是 JSON
+        text(json.dumps(GOOD_REPORT, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.repairs == 1
+    assert result.report is not None
+    last_seen = client.seen[2][0][-1]
+    assert last_seen["role"] == "user"
+    assert "不是合法 JSON" in last_seen["content"]
+
+
+async def test_hiding_refuting_evidence_gets_caught_and_fixed():
+    """核心的失败场景：模型只引对自己有利的证据。
+
+    不筛掉它的话，这份报告读起来比诚实版更有说服力。
+    校验器要拦下，并把错误理由原样喂回模型，它才改得对。
+    """
+    bad = json.loads(json.dumps(GOOD_REPORT, ensure_ascii=False))
+    bad["findings"][1]["evidence_ids"] = ["E3"]      # 把反驳 E2 藏了
+    bad["findings"][1]["rationale"] = ""
+
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(bad, ensure_ascii=False)),
+        text(json.dumps(GOOD_REPORT, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.repairs == 1
+    assert result.report is not None
+    backfill = client.seen[2][0][-1]["content"]
+    assert "只挑有利证据" in backfill and "E2" in backfill
+
+
+async def test_repairs_are_bounded():
+    """模型死活写不对时，不能无限重试把钱烧光。"""
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text("{不是 JSON"), text("{不是 JSON"), text("{不是 JSON"),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "max_repairs"
+    assert result.repairs == 2
+    assert result.report is None
+    assert client._responses == []      # 恰好用完，没多发请求
+
+
+async def test_claims_failure_stops_before_any_tool_call():
+    """第 1 段就拿不到清单的话，后面的调查根本不该开始。"""
+    inv, client = make_investigator([text("抱歉，我不太确定。")])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "claims_failed"
+    assert result.report is None
+    assert len(client.seen) == 1        # 只问了一次，没去调查
+
+
+async def test_budget_exhaustion_reports_no_answer_rather_than_bad_json():
+    """轮数用完时 outcome.answer 是 None —— 那不是"报告写错了"，不该去重试。"""
+    inv, client = make_investigator(
+        [text(CLAIMS_JSON), text("{不是 JSON")],   # 只给两条：第 3 次绝不能被调用
+        max_rounds=2,
+    )
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "budget_exhausted"
+    assert result.report is None
+
+
+def test_code_fence_is_stripped():
+    assert _strip_fence('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert _strip_fence('  {"a": 1}  ') == '{"a": 1}'

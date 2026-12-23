@@ -1,0 +1,63 @@
+"""第 3 周第 5 步：三段式调查 + 报告校验，真跑一次。
+
+跑法：  python scripts\\step6_structured_report.py
+
+这一次会调 3~5 次模型（列说法 + 调查 + 出报告，可能需要一次重写）。
+每次重写的错误清单都会打印出来，你能看到校验器是怎么把模型按回去改的。
+"""
+
+import asyncio
+
+from dotenv import load_dotenv
+
+from app.agent.investigator import Investigator
+from app.agent.llm_client import LLMClient
+from app.harness.budget import ExecutionBudget
+from app.harness.tool_registry import ToolRegistry
+from app.tools.base import MockMetricsTool
+from app.tools.mock_log_tool import MockLogTool
+from step4_run_loop import DATASET, LOGS
+
+load_dotenv()
+
+
+async def main() -> None:
+    registry = ToolRegistry()
+    registry.register(MockMetricsTool(dataset=DATASET))
+    registry.register(MockLogTool(dataset=LOGS))
+
+    investigator = Investigator(
+        client=LLMClient.from_env(),
+        registry=registry,
+        budget=ExecutionBudget(max_rounds=8, max_tool_calls=20, max_calls_per_tool=5),
+    )
+    result = await investigator.run("order-service 最近 10 分钟 5xx 升高，帮我看看是什么情况。")
+
+    print(f"结果 = {result.stopped_by}   重写 {result.repairs} 次   "
+          f"{result.rounds} 轮   {result.total_tokens} tokens")
+
+    print("\n候选说法（第 1 段，未查数据前定下的）：")
+    for c in result.claims:
+        print(f"  {c.claim_id}  {c.text}")
+
+    if result.errors:
+        print("\n未通过校验的原因：")
+        for e in result.errors:
+            print(f"  - {e}")
+
+    report = result.report
+    if report is None:
+        print("\n没有可交付的报告。")
+        return
+
+    print(f"\n最终报告：根因 = {report.root_cause_id}")
+    for f in report.findings:
+        print(f"  [{f.claim_id}] 置信度={f.confidence.value}  引用={list(f.evidence_ids)}")
+        if f.rationale:
+            print(f"        取舍：{f.rationale}")
+    if report.open_claim_ids:
+        print(f"  仍待定：{list(report.open_claim_ids)}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -30,8 +30,10 @@ def make(findings=(), open_ids=(), root_cause: str | None = "C6",
 def test_honest_report_passes():
     """两边证据都引、每个候选说法都有交代，校验就该闭嘴。"""
     errors = validate(make(
-        findings=[Finding("C2", ("E7", "E2"), Confidence.LOW),
-                  Finding("C6", ("E6", "E8"), Confidence.MEDIUM)],
+        findings=[Finding("C2", ("E7", "E2"), Confidence.LOW,
+                          rationale="E2 的 p95 没涨说明慢查询不是主因"),
+                  Finding("C6", ("E6", "E8"), Confidence.MEDIUM,
+                          rationale="E8 的 NPE 早于 Redis 拒绝，但更可能是连接池失效的结果")],
     ), EVIDENCE)
     assert errors == []
 
@@ -43,11 +45,20 @@ def test_hiding_refuting_evidence_is_rejected():
     这份报告读起来比诚实版更有说服力，但结论方向可能是反的。
     """
     errors = validate(make(findings=[
-        Finding("C2", ("E7", "E2"), Confidence.LOW),
+        Finding("C2", ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
         Finding("C6", ("E6",), Confidence.HIGH),
     ]), EVIDENCE)
     assert len(errors) == 1
     assert "只挑有利证据" in errors[0] and "E8" in errors[0]
+
+
+def test_citing_refuting_evidence_without_rationale_is_rejected():
+    """反驳证据引了，却不说为什么还站得住 —— 等于把矛盾丢给读的人自己猜。"""
+    errors = validate(make(findings=[
+        Finding("C2", ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+        Finding("C6", ("E6", "E8"), Confidence.MEDIUM),      # rationale 空
+    ]), EVIDENCE)
+    assert any("rationale 为空" in e for e in errors)
 
 
 def test_fabricated_citation_is_rejected():
@@ -95,7 +106,8 @@ def test_unresolved_claim_can_be_declared_instead():
     有了这条，模型才敢老实写"待定"而不是硬凑一个结论。
     """
     errors = validate(make(
-        findings=[Finding("C6", ("E6", "E8"), Confidence.MEDIUM)],
+        findings=[Finding("C6", ("E6", "E8"), Confidence.MEDIUM,
+                          rationale="NPE 更可能是连接池失效的结果")],
         open_ids=("C2",),
     ), EVIDENCE)
     assert errors == []

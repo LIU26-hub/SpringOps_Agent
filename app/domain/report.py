@@ -31,6 +31,12 @@ class Finding:
 
     evidence_ids: tuple[str, ...]
     confidence: Confidence
+    rationale: str = ""
+    """为什么采信（或否掉）这个说法的取舍说明。
+
+    当这个说法有反驳证据时，必须写 —— 反驳证据引用了却不解释为何仍站得住，
+    等于把矛盾塞进报告让读的人自己猜。空着会被 validate 拦下。
+    """
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,11 @@ def validate(report: Report, evidence: list[Evidence]) -> list[str]:
             errors.append(
                 f"说法{label(finding.claim_id)}有反驳证据 {hiding} 却没被引用 —— "
                 "只挑有利证据的结论不予接受，请说明为何仍采信该说法"
+            )
+        elif refuted and not finding.rationale.strip():
+            errors.append(
+                f"说法{label(finding.claim_id)}存在反驳证据 {refuted}，但 rationale 为空 —— "
+                "请说明为何仍采信该说法"
             )
 
     # ---- 3. 每个候选说法都必须有交代 ----

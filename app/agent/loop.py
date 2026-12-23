@@ -37,11 +37,23 @@ class AgentLoop:
     registry: ToolRegistry
     budget: ExecutionBudget
 
-    async def investigate(self, question: str) -> LoopOutcome:
+    async def investigate(self, question: str, system_extra: str = "") -> LoopOutcome:
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + system_extra},
             {"role": "user", "content": question},
         ]
+        return await self._run(messages)
+
+    async def resume(self, messages: list[dict[str, Any]], instruction: str) -> LoopOutcome:
+        """带着已有对话继续跑。
+
+        第 5 步要用：报告校验没过时，把错误清单作为一条 user 消息追加进去，
+        模型看得到自己刚才写了什么、错在哪，才能改。
+        新建列表而不是原地改 —— 上一次的 outcome.messages 还要留给人看。
+        """
+        return await self._run([*messages, {"role": "user", "content": instruction}])
+
+    async def _run(self, messages: list[dict[str, Any]]) -> LoopOutcome:
         tool_errors = 0
 
         # 循环条件从"我写死的轮数"变成"预算还没花完"。
