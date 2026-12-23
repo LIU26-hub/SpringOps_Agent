@@ -40,8 +40,13 @@ async def main() -> None:
     for c in result.claims:
         print(f"  {c.claim_id}  {c.text}")
 
+    for i, errs in enumerate(result.repair_log, start=1):
+        print(f"\n第 {i} 次被校验拦下，喂回给模型的是：")
+        for e in errs:
+            print(f"  - {e}")
+
     if result.errors:
-        print("\n未通过校验的原因：")
+        print("\n最终仍未通过校验的原因：")
         for e in result.errors:
             print(f"  - {e}")
 

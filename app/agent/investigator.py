@@ -68,6 +68,11 @@ class InvestigationResult:
     messages: list[dict[str, Any]] = field(default_factory=list)
     rounds: int = 0
     total_tokens: int = 0
+    repair_log: list[list[str]] = field(default_factory=list)
+    """每次被校验打回时喂给模型的错误清单，按发生顺序。
+
+    校验通过时 errors 会被清空，但"模型改过什么"仍然要看得到 —— 那是整次调查里最有信息量的部分。
+    """
 
 
 def _strip_fence(text: str) -> str:
@@ -99,28 +104,30 @@ class Investigator:
         outcome = await loop.investigate(question, system_extra=self._rules(claims))
 
         repairs = 0
+        repair_log: list[list[str]] = []
         while True:
             if outcome.answer is None:
                 # 预算耗尽时 _run 压根没给出答案，不是"报告写错了"
                 return InvestigationResult(
                     None, claims, [outcome.stopped_by], repairs, "budget_exhausted",
-                    outcome.messages, outcome.rounds, outcome.total_tokens,
+                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
                 )
 
             report, errors = self._parse_and_validate(outcome.answer, claims, service)
             if not errors and report is not None:
                 return InvestigationResult(
                     report, claims, [], repairs, "validated",
-                    outcome.messages, outcome.rounds, outcome.total_tokens,
+                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
                 )
 
             if repairs >= self.max_repairs:
                 return InvestigationResult(
                     None, claims, errors, repairs, "max_repairs",
-                    outcome.messages, outcome.rounds, outcome.total_tokens,
+                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
                 )
 
             repairs += 1
+            repair_log.append(errors)
             outcome = await loop.resume(outcome.messages, self._repair_prompt(errors))
 
     # ------------------------------------------------------------ 第 1 段

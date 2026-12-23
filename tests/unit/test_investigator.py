@@ -137,6 +137,10 @@ async def test_hiding_refuting_evidence_gets_caught_and_fixed():
     assert result.report is not None
     backfill = client.seen[2][0][-1]["content"]
     assert "只挑有利证据" in backfill and "E2" in backfill
+    # 校验通过后 errors 会清空，但打回的历史必须还在
+    assert result.errors == []
+    assert len(result.repair_log) == 1
+    assert any("只挑有利证据" in e for e in result.repair_log[0])
 
 
 async def test_repairs_are_bounded():
