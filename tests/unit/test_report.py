@@ -159,6 +159,26 @@ def test_unresolved_claim_can_be_declared_instead():
     assert errors == []
 
 
+def test_unknown_open_claim_is_rejected():
+    """待定列表里冒出一个不存在于候选清单的编号 —— 现在它会触发续跑，编号必须是真的。"""
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+                  Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果")],
+        open_ids=("C12",),
+    ), EVIDENCE)
+    assert any("open_claim_ids" in e and "C12" in e for e in errors)
+
+
+def test_claim_cannot_be_both_concluded_and_open():
+    """一条说法既给了结论又列进待定 —— 模型自己都没想清楚，必须拦住。"""
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+                  Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果")],
+        open_ids=("C2",),
+    ), EVIDENCE)
+    assert any("既有结论又被列入待定" in e for e in errors)
+
+
 def test_accept_claim_with_only_refuting_evidence_is_rejected():
     """采信一个说法，却只有反驳它的证据 —— 方向反了。"""
     one_sided = [Evidence("E2", "query_metrics", "p95 没涨", "C2", Stance.REFUTES)]

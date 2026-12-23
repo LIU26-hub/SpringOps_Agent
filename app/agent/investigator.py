@@ -12,6 +12,11 @@
 AgentLoop 已经处理了白名单、参数错误、预算、tool_call_id 配对。
 这里只需要在它无法继续（给不出工具调用）时接手解析报告 ——
 用的是 loop.resume() 把错误清单当一条 user 消息塞回去，不另起炉灶。
+
+第 4 周把 open_claim_ids 接上了：报告通过校验但还有待定说法时，
+用同一个 loop.resume() 再给一轮补充调查，点名那几条待定说法。
+续跑次数用完仍定不下来就如实交付（stopped_by=open_claims_remain）；
+续跑失败（预算耗尽或改不对）则沿用上一份通过校验的报告 —— 不把诚实报告扔掉。
 """
 
 import json
@@ -52,6 +57,8 @@ REPORT_RULES = """
 }
 硬性规则：
 - 每个候选说法都要出现在 findings 或 open_claim_ids 里，一条都不能漏。
+- open_claim_ids 只放确实缺数据、既不能采信也不能否掉的说法编号；能判的必须给 verdict。
+  系统会针对待定说法再给一轮补充调查。
 - verdict 只有两种：accept=采信，reject=否掉。否掉的也要写进 findings，不要删。
 - accept 必须有支持它的证据；reject 必须有反驳它的证据。
 - 同一条数据可以既支持某个说法、又反驳另一个说法，那算两条 evidence，observation 原文照抄。
@@ -78,6 +85,12 @@ class InvestigationResult:
     校验通过时 errors 会被清空，但"模型改过什么"仍然要看得到 —— 那是整次调查里最有信息量的部分。
     """
 
+    continuations: int = 0
+    """发起过几次续跑（补充调查轮次）。"""
+
+    open_history: list[tuple[str, ...]] = field(default_factory=list)
+    """每份通过校验的报告里还剩哪些待定说法，按发生顺序；最后一项是最终报告的。"""
+
 
 def _strip_fence(text: str) -> str:
     t = text.strip()
@@ -94,6 +107,8 @@ class Investigator:
     registry: ToolRegistry
     budget: ExecutionBudget
     max_repairs: int = 2
+    max_continuations: int = 1
+    """最多续跑几轮。续跑和重写共用同一个 budget：一个任务一本账。"""
 
     async def run(self, question: str, service: str = "order-service") -> InvestigationResult:
         claims = await self._collect_claims(question)
@@ -107,32 +122,49 @@ class Investigator:
         loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget)
         outcome = await loop.investigate(question, system_extra=self._rules(claims))
 
-        repairs = 0
+        repairs = 0                 # 总共改了几次报告
+        repairs_this_report = 0     # 当前这份报告已经改了几次（每份报告各有 max_repairs 次机会）
         repair_log: list[list[str]] = []
+        continuations = 0
+        open_history: list[tuple[str, ...]] = []
+        last_report: Report | None = None
+
+        def done(report: Report | None, errors: list[str], stopped_by: str) -> InvestigationResult:
+            return InvestigationResult(
+                report, claims, errors, repairs, stopped_by,
+                outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
+                continuations, open_history,
+            )
+
         while True:
             if outcome.answer is None:
-                # 预算耗尽时 _run 压根没给出答案，不是"报告写错了"
-                return InvestigationResult(
-                    None, claims, [outcome.stopped_by], repairs, "budget_exhausted",
-                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
-                )
+                # 预算耗尽时 _run 压根没给出答案，不是"报告写错了"。
+                # 如果之前已经有一份通过校验的报告（续跑途中预算用完），就交付它。
+                return done(last_report, [outcome.stopped_by] if last_report is None else [],
+                            "budget_exhausted")
 
             report, errors = self._parse_and_validate(outcome.answer, claims, service)
-            if not errors and report is not None:
-                return InvestigationResult(
-                    report, claims, [], repairs, "validated",
-                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
-                )
+            if errors:
+                if repairs_this_report >= self.max_repairs:
+                    return done(last_report, errors, "max_repairs")
+                repairs += 1
+                repairs_this_report += 1
+                repair_log.append(errors)
+                outcome = await loop.resume(outcome.messages, self._repair_prompt(errors))
+                continue
 
-            if repairs >= self.max_repairs:
-                return InvestigationResult(
-                    None, claims, errors, repairs, "max_repairs",
-                    outcome.messages, outcome.rounds, outcome.total_tokens, repair_log,
-                )
+            last_report = report
+            open_history.append(report.open_claim_ids)
 
-            repairs += 1
-            repair_log.append(errors)
-            outcome = await loop.resume(outcome.messages, self._repair_prompt(errors))
+            if not report.open_claim_ids:
+                return done(report, [], "validated")
+
+            if continuations >= self.max_continuations:
+                return done(report, [], "open_claims_remain")
+
+            continuations += 1
+            repairs_this_report = 0
+            outcome = await loop.resume(outcome.messages, self._continue_prompt(report))
 
     # ------------------------------------------------------------ 第 1 段
     async def _collect_claims(self, question: str) -> list[Claim]:
@@ -218,4 +250,20 @@ class Investigator:
             "你上一份报告没通过校验：\n"
             f"{listed}\n\n"
             "请针对上面的问题修改，重新输出完整的 JSON 报告（格式同上），不要调用工具。"
+        )
+
+    @staticmethod
+    def _continue_prompt(report: Report) -> str:
+        wanted = set(report.open_claim_ids)
+        lines = "\n".join(
+            f"- {c.claim_id}「{c.text}」" for c in report.candidate_claims if c.claim_id in wanted
+        )
+        return (
+            "你上一份报告里把这些候选说法列成了待定（还缺数据，无法定论）：\n"
+            f"{lines}\n\n"
+            "请继续调用工具，专门针对这些说法补充查证。查完后重新输出完整的 JSON 报告"
+            "（格式同上，不要解释文字，不要代码块标记）：\n"
+            "- 候选说法清单不变，不得新增或删除编号；\n"
+            "- evidence 列出两轮查到的全部证据，evidence_id 不得重复；\n"
+            "- 仍然定不下来的可以继续留在 open_claim_ids 里，不要硬下结论。"
         )

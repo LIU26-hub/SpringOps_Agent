@@ -2,7 +2,8 @@
 
 跑法：  python scripts\\step6_structured_report.py
 
-这一次会调 3~5 次模型（列说法 + 调查 + 出报告，可能需要一次重写）。
+这一次会调 3~5 次模型（列说法 + 调查 + 出报告，可能需要一次重写；
+报告里若有待定说法，还会续跑一轮专门查它们）。
 每次重写的错误清单都会打印出来，你能看到校验器是怎么把模型按回去改的。
 """
 
@@ -30,10 +31,11 @@ async def main() -> None:
         client=LLMClient.from_env(),
         registry=registry,
         budget=ExecutionBudget(max_rounds=8, max_tool_calls=20, max_calls_per_tool=5),
+        max_continuations=1,
     )
     result = await investigator.run("order-service 最近 10 分钟 5xx 升高，帮我看看是什么情况。")
 
-    print(f"结果 = {result.stopped_by}   重写 {result.repairs} 次   "
+    print(f"结果 = {result.stopped_by}   重写 {result.repairs} 次   续跑 {result.continuations} 次   "
           f"{result.rounds} 轮   {result.total_tokens} tokens")
 
     print("\n候选说法（第 1 段，未查数据前定下的）：")
@@ -45,8 +47,14 @@ async def main() -> None:
         for e in errs:
             print(f"  - {e}")
 
+    if result.continuations:
+        print("\n每份通过校验的报告还剩下哪些待定说法：")
+        for i, open_ids in enumerate(result.open_history, start=1):
+            print(f"  第 {i} 份：{'无待定' if not open_ids else '待定 ' + ', '.join(open_ids)}")
+
     if result.errors:
-        print("\n最终仍未通过校验的原因：")
+        heading = "最终仍未通过校验的原因：" if result.report is None else "续跑未通过校验（沿用上一份报告）："
+        print(f"\n{heading}")
         for e in result.errors:
             print(f"  - {e}")
 

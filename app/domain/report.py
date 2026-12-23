@@ -151,7 +151,13 @@ def validate(report: Report, evidence: list[Evidence]) -> list[str]:
             )
 
     # ---- 3. 每个候选说法都必须有交代 ----
-    addressed = {f.claim_id for f in report.findings} | set(report.open_claim_ids)
+    concluded = {f.claim_id for f in report.findings}
+    for claim_id in report.open_claim_ids:
+        if claim_id not in claims_by_id:
+            errors.append(f"open_claim_ids 里的 {claim_id} 不在候选清单里，待定也得是指定的说法")
+        elif claim_id in concluded:
+            errors.append(f"候选说法{label(claim_id)}既有结论又被列入待定，一条说法只能占一个位置")
+    addressed = concluded | set(report.open_claim_ids)
     for claim_id in claims_by_id:
         if claim_id not in addressed:
             errors.append(

@@ -39,6 +39,42 @@ GOOD_REPORT = {
 }
 
 
+# 第一份报告把 C2 列为待定（只交代了 C1），等续跑补齐
+OPEN_REPORT = {
+    "evidence": [
+        {"evidence_id": "E1", "source": "query_logs",
+         "observation": "10:08 connection refused to redis:6379",
+         "claim_id": "C1", "stance": "supports"},
+    ],
+    "findings": [
+        {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+         "confidence": "medium", "rationale": ""},
+    ],
+    "root_cause_id": "C1",
+    "open_claim_ids": ["C2"],
+}
+
+# 续跑查完 C2 后的完整报告
+RESOLVED_REPORT = {
+    "evidence": [
+        {"evidence_id": "E1", "source": "query_logs",
+         "observation": "10:08 connection refused to redis:6379",
+         "claim_id": "C1", "stance": "supports"},
+        {"evidence_id": "E2", "source": "query_metrics",
+         "observation": "p95_latency_ms 180 -> 210",
+         "claim_id": "C2", "stance": "refutes"},
+    ],
+    "findings": [
+        {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+         "confidence": "medium", "rationale": ""},
+        {"claim_id": "C2", "verdict": "reject", "evidence_ids": ["E2"],
+         "confidence": "high", "rationale": "p95 只从 180 升到 210，没有延迟暴涨"},
+    ],
+    "root_cause_id": "C1",
+    "open_claim_ids": [],
+}
+
+
 def text(content: str) -> LLMResponse:
     return LLMResponse(content=content, tool_calls=[], finish_reason="stop",
                        model="fake", usage={"total_tokens": 50},
@@ -210,6 +246,79 @@ async def test_rejecting_a_claim_with_only_refuting_evidence_passes():
     assert result.stopped_by == "validated"
     assert result.repairs == 0
     assert result.report is not None
+
+
+async def test_open_claim_triggers_continuation_then_resolves():
+    """报告通过校验但把 C2 列为待定 -> 续跑一轮，点名 C2 再查，最后把 C2 定性。"""
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(OPEN_REPORT, ensure_ascii=False)),
+        tool_call("query_logs", {"service": "order-service"}),   # 续跑里还能调工具
+        text(json.dumps(RESOLVED_REPORT, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "validated"
+    assert result.continuations == 1
+    assert result.open_history == [("C2",), ()]
+    assert result.report is not None and result.report.open_claim_ids == ()
+    # 续跑提示点名了待定说法，且是接着原对话问的（模型看得到自己交过的报告）
+    prompt = client.seen[2][0][-1]
+    assert prompt["role"] == "user"
+    assert "C2" in prompt["content"] and "待定" in prompt["content"]
+    assert "根因是慢查询拖垮了请求" in prompt["content"]
+    assert client.seen[2][1] is not None
+    assert any(m.get("role") == "tool" for m in client.seen[3][0])
+
+
+async def test_open_claim_stays_open_after_continuation_quota_exhausted():
+    """续跑一轮后 C2 还是查不清 -> 如实交付待定，不再无限续下去。"""
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(OPEN_REPORT, ensure_ascii=False)),
+        text(json.dumps(OPEN_REPORT, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "open_claims_remain"
+    assert result.continuations == 1
+    assert result.open_history == [("C2",), ("C2",)]
+    assert result.report is not None and result.report.open_claim_ids == ("C2",)
+    assert client._responses == []      # 没多发请求
+
+
+async def test_budget_exhausted_during_continuation_keeps_last_report():
+    """预算在续跑时用完 -> 交付上一份通过校验的报告（它诚实标着待定），不能扔掉。"""
+    inv, client = make_investigator(
+        [text(CLAIMS_JSON), text(json.dumps(OPEN_REPORT, ensure_ascii=False))],
+        max_rounds=2,
+    )
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "budget_exhausted"
+    assert result.report is not None
+    assert result.report.open_claim_ids == ("C2",)
+    assert result.open_history == [("C2",)]
+    assert len(client.seen) == 2        # 续跑没真的发出请求
+
+
+async def test_failed_continuation_falls_back_to_last_validated_report():
+    """续跑交出的报告死活不合格 -> 沿用上一份通过校验的报告，并把错误留下给人看。"""
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(OPEN_REPORT, ensure_ascii=False)),
+        text("{不是 JSON"), text("{不是 JSON"), text("{不是 JSON"),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "max_repairs"
+    assert result.report is not None
+    assert result.report.open_claim_ids == ("C2",)
+    assert result.repairs == 2
+    assert result.continuations == 1
+    assert any("不是合法 JSON" in e for e in result.errors)
+    assert len(result.repair_log) == 2
+    assert client._responses == []
 
 
 def test_code_fence_is_stripped():
