@@ -29,9 +29,10 @@ GOOD_REPORT = {
          "claim_id": "C2", "stance": "supports"},
     ],
     "findings": [
-        {"claim_id": "C1", "evidence_ids": ["E1"], "confidence": "medium", "rationale": ""},
-        {"claim_id": "C2", "evidence_ids": ["E3", "E2"], "confidence": "low",
-         "rationale": "p95 没涨说明慢查询不是主因"},
+        {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+         "confidence": "medium", "rationale": ""},
+        {"claim_id": "C2", "verdict": "accept", "evidence_ids": ["E3", "E2"],
+         "confidence": "low", "rationale": "p95 没涨说明慢查询不是主因"},
     ],
     "root_cause_id": "C1",
     "open_claim_ids": [],
@@ -177,6 +178,38 @@ async def test_budget_exhaustion_reports_no_answer_rather_than_bad_json():
 
     assert result.stopped_by == "budget_exhausted"
     assert result.report is None
+
+
+async def test_rejecting_a_claim_with_only_refuting_evidence_passes():
+    """真跑撞出来的那次失败：模型把被否掉的说法标成 reject，只有反驳证据。
+
+    这完全合法 —— 本次候选 6 条，被否掉的比被采信的多。
+    """
+    reject_report = {
+        "evidence": [
+            {"evidence_id": "E1", "source": "query_logs", "observation": "redis refused",
+             "claim_id": "C1", "stance": "supports"},
+            {"evidence_id": "E2", "source": "query_metrics", "observation": "p95 180 -> 210",
+             "claim_id": "C2", "stance": "refutes"},
+        ],
+        "findings": [
+            {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+             "confidence": "medium", "rationale": ""},
+            {"claim_id": "C2", "verdict": "reject", "evidence_ids": ["E2"],
+             "confidence": "high", "rationale": "p95 没有上涨，排除慢查询"},
+        ],
+        "root_cause_id": "C1",
+        "open_claim_ids": [],
+    }
+    inv, _ = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(reject_report, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "validated"
+    assert result.repairs == 0
+    assert result.report is not None
 
 
 def test_code_fence_is_stripped():

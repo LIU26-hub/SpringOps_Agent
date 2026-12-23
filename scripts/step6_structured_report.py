@@ -57,7 +57,8 @@ async def main() -> None:
 
     print(f"\n最终报告：根因 = {report.root_cause_id}")
     for f in report.findings:
-        print(f"  [{f.claim_id}] 置信度={f.confidence.value}  引用={list(f.evidence_ids)}")
+        verdict = "采信" if f.verdict.value == "accept" else "否掉"
+        print(f"  [{f.claim_id}] {verdict}  置信度={f.confidence.value}  引用={list(f.evidence_ids)}")
         if f.rationale:
             print(f"        取舍：{f.rationale}")
     if report.open_claim_ids:

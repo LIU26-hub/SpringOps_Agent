@@ -21,7 +21,7 @@ from typing import Any
 from app.agent.llm_client import LLMClient
 from app.agent.loop import AgentLoop
 from app.domain.evidence import Claim, Evidence, Stance
-from app.domain.report import Confidence, Finding, Report, validate
+from app.domain.report import Confidence, Finding, Report, Verdict, validate
 from app.harness.budget import ExecutionBudget
 from app.harness.tool_registry import ToolRegistry
 
@@ -44,7 +44,7 @@ REPORT_RULES = """
      "claim_id": "C1", "stance": "supports 或 refutes"}
   ],
   "findings": [
-    {"claim_id": "C1", "evidence_ids": ["E1"],
+    {"claim_id": "C1", "verdict": "accept 或 reject", "evidence_ids": ["E1"],
      "confidence": "high 或 medium 或 low", "rationale": "为什么采信或否掉这个说法"}
   ],
   "root_cause_id": "C1 或 null",
@@ -52,8 +52,12 @@ REPORT_RULES = """
 }
 硬性规则：
 - 每个候选说法都要出现在 findings 或 open_claim_ids 里，一条都不能漏。
+- verdict 只有两种：accept=采信，reject=否掉。否掉的也要写进 findings，不要删。
+- accept 必须有支持它的证据；reject 必须有反驳它的证据。
 - 同一条数据可以既支持某个说法、又反驳另一个说法，那算两条 evidence，observation 原文照抄。
-- 某个说法如果同时有支持证据和反驳证据，两边都要写进 evidence_ids，并在 rationale 里说明为何仍采信。
+- 不管 accept 还是 reject，与裁决相反方向的证据也要写进 evidence_ids，
+  并在 rationale 里说明为何仍这样裁决（比如否掉了 C4 但有人支持过它）。
+- root_cause_id 必须是一个 verdict=accept 的说法编号，没查出来就填 null。
 - evidence_id 从 E1 起编号，不得引用不存在的编号。
 """
 
@@ -183,6 +187,7 @@ class Investigator:
             try:
                 findings.append(Finding(
                     claim_id=str(item["claim_id"]),
+                    verdict=Verdict(item["verdict"]),
                     evidence_ids=tuple(str(e) for e in item["evidence_ids"]),
                     confidence=Confidence(item["confidence"]),
                     rationale=str(item.get("rationale", "")),

@@ -5,7 +5,7 @@
 """
 
 from app.domain.evidence import Claim, Evidence, Stance
-from app.domain.report import Confidence, Finding, Report, validate
+from app.domain.report import Confidence, Finding, Report, Verdict, validate
 
 SLOW = Claim("C2", "根因是数据库慢查询（1.9s）拖垮了请求")
 REDIS = Claim("C6", "根因是 Redis 不可达")
@@ -30,12 +30,49 @@ def make(findings=(), open_ids=(), root_cause: str | None = "C6",
 def test_honest_report_passes():
     """两边证据都引、每个候选说法都有交代，校验就该闭嘴。"""
     errors = validate(make(
-        findings=[Finding("C2", ("E7", "E2"), Confidence.LOW,
-                          rationale="E2 的 p95 没涨说明慢查询不是主因"),
-                  Finding("C6", ("E6", "E8"), Confidence.MEDIUM,
-                          rationale="E8 的 NPE 早于 Redis 拒绝，但更可能是连接池失效的结果")],
+        findings=[
+            Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW,
+                    rationale="p95 没涨说明慢查询不是主因"),
+            Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM,
+                    rationale="E8 的 NPE 早于 Redis 拒绝，但更可能是连接池失效的结果"),
+        ],
     ), EVIDENCE)
     assert errors == []
+
+
+def test_reject_with_only_refuting_evidence_passes():
+    """真跑撞出来的那条路：被否掉的说法只有反驳证据，这是正常的，不是违规。
+
+    没有 reject 这个出口时，模型只能给被否掉的说法编一条支持证据，
+    或者永远交不出报告 —— 校验器会逼出造假。
+    """
+    only_refuting = [ev for ev in EVIDENCE
+                     if ev.claim_id == "C2" and ev.stance is Stance.REFUTES]
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E2",), Confidence.HIGH,
+                          rationale="p95 未上涨，排除慢查询")],
+        root_cause=None, claims=(SLOW,),
+    ), only_refuting)
+    assert errors == []
+
+
+def test_reject_without_refuting_evidence_is_rejected():
+    """说"我否掉了它"，却一条反驳证据都没有。"""
+    only_support = [Evidence("E7", "query_logs", "slow query 1.9s", "C2", Stance.SUPPORTS)]
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E7",), Confidence.LOW, rationale="感觉不像")],
+        root_cause=None, claims=(SLOW,),
+    ), only_support)
+    assert any("否掉却没有任何反驳它的证据" in e for e in errors)
+
+
+def test_reject_hiding_supporting_evidence_is_rejected():
+    """否掉一个说法时，支持过它的证据也得摆出来 —— 不能只挑有利的。"""
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E2",), Confidence.LOW, rationale="看 p95")],
+        root_cause=None, claims=(SLOW,),
+    ), EVIDENCE)
+    assert any("只挑有利证据" in e and "E7" in e for e in errors)
 
 
 def test_hiding_refuting_evidence_is_rejected():
@@ -45,8 +82,8 @@ def test_hiding_refuting_evidence_is_rejected():
     这份报告读起来比诚实版更有说服力，但结论方向可能是反的。
     """
     errors = validate(make(findings=[
-        Finding("C2", ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
-        Finding("C6", ("E6",), Confidence.HIGH),
+        Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+        Finding("C6", Verdict.ACCEPT, ("E6",), Confidence.HIGH),
     ]), EVIDENCE)
     assert len(errors) == 1
     assert "只挑有利证据" in errors[0] and "E8" in errors[0]
@@ -55,8 +92,8 @@ def test_hiding_refuting_evidence_is_rejected():
 def test_citing_refuting_evidence_without_rationale_is_rejected():
     """反驳证据引了，却不说为什么还站得住 —— 等于把矛盾丢给读的人自己猜。"""
     errors = validate(make(findings=[
-        Finding("C2", ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
-        Finding("C6", ("E6", "E8"), Confidence.MEDIUM),      # rationale 空
+        Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+        Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM),      # rationale 空
     ]), EVIDENCE)
     assert any("rationale 为空" in e for e in errors)
 
@@ -64,8 +101,8 @@ def test_citing_refuting_evidence_without_rationale_is_rejected():
 def test_fabricated_citation_is_rejected():
     """模型编一个不存在的编号 —— "不得编造"从 prompt 请求变成代码。"""
     errors = validate(make(findings=[
-        Finding("C2", ("E7", "E2"), Confidence.LOW),
-        Finding("C6", ("E99",), Confidence.HIGH),
+        Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+        Finding("C6", Verdict.ACCEPT, ("E99",), Confidence.HIGH),
     ]), EVIDENCE)
     assert any("E99 不存在于证据表" in e for e in errors)
 
@@ -73,20 +110,30 @@ def test_fabricated_citation_is_rejected():
 def test_claim_not_in_candidate_list_is_rejected():
     """结论冒出来了，但它不在动手查之前定下的候选清单里。"""
     errors = validate(make(findings=[
-        Finding("C9", ("E6",), Confidence.MEDIUM),
-        Finding("C2", ("E7", "E2"), Confidence.LOW),
-        Finding("C6", ("E6", "E8"), Confidence.MEDIUM),
+        Finding("C9", Verdict.ACCEPT, ("E6",), Confidence.MEDIUM),
+        Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+        Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果"),
     ]), EVIDENCE)
     assert any("不在候选清单里" in e for e in errors)
 
 
 def test_root_cause_not_in_candidate_list_is_rejected():
     errors = validate(make(
-        findings=[Finding("C2", ("E7", "E2"), Confidence.LOW),
-                  Finding("C6", ("E6", "E8"), Confidence.MEDIUM)],
+        findings=[Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+                  Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果")],
         root_cause="C7",
     ), EVIDENCE)
     assert any("根因不能凭空冒出来" in e for e in errors)
+
+
+def test_root_cause_must_be_accepted_not_rejected():
+    """被否掉的说法不能当根因。"""
+    errors = validate(make(
+        findings=[Finding("C2", Verdict.REJECT, ("E7", "E2"), Confidence.LOW, rationale="p95 没涨"),
+                  Finding("C6", Verdict.REJECT, ("E6", "E8"), Confidence.LOW, rationale="说不通")],
+        root_cause="C6",
+    ), EVIDENCE)
+    assert any("没有被任何 verdict=accept 的 finding 采信" in e for e in errors)
 
 
 def test_silently_skipped_claim_is_rejected():
@@ -95,7 +142,7 @@ def test_silently_skipped_claim_is_rejected():
     这条堵的是"挑软柿子"：把难否的说法悄悄略过，只写自己有把握的那几条。
     """
     errors = validate(make(
-        findings=[Finding("C6", ("E6", "E8"), Confidence.MEDIUM)],
+        findings=[Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果")],
     ), EVIDENCE)
     assert any("被静默跳过了" in e for e in errors)
 
@@ -106,18 +153,17 @@ def test_unresolved_claim_can_be_declared_instead():
     有了这条，模型才敢老实写"待定"而不是硬凑一个结论。
     """
     errors = validate(make(
-        findings=[Finding("C6", ("E6", "E8"), Confidence.MEDIUM,
-                          rationale="NPE 更可能是连接池失效的结果")],
+        findings=[Finding("C6", Verdict.ACCEPT, ("E6", "E8"), Confidence.MEDIUM, rationale="NPE 是后果")],
         open_ids=("C2",),
     ), EVIDENCE)
     assert errors == []
 
 
-def test_claim_with_only_refuting_evidence_is_rejected():
-    """一个说法只有反证、没有正证，就不该作为结论出现。"""
+def test_accept_claim_with_only_refuting_evidence_is_rejected():
+    """采信一个说法，却只有反驳它的证据 —— 方向反了。"""
     one_sided = [Evidence("E2", "query_metrics", "p95 没涨", "C2", Stance.REFUTES)]
     errors = validate(make(
-        findings=[Finding("C2", ("E2",), Confidence.LOW)],
+        findings=[Finding("C2", Verdict.ACCEPT, ("E2",), Confidence.LOW, rationale="硬凑")],
         root_cause=None, claims=(SLOW,),
     ), one_sided)
-    assert any("没有任何支持它的证据" in e for e in errors)
+    assert any("采信却没有任何支持它的证据" in e for e in errors)

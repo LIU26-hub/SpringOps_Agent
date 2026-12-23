@@ -24,17 +24,33 @@ class Confidence(str, Enum):
     LOW = "low"          # 只够排除别的方向，本身还没被直接证实
 
 
+class Verdict(str, Enum):
+    """对一条候选说法的裁决：采信还是否掉。
+
+    为什么必须有这个字段？
+    一次调查里被否掉的候选说法往往比被采信的多（本次真跑是 3 个否掉、1 个采信）。
+    没有 verdict 时，"我否掉了 C4" 只能写成一条没有支持证据的 finding ——
+    规则会把它当成"凭空下结论"拦下来，于是模型要么永远交不出报告，
+    要么被迫给被否掉的说法编一条支持证据。校验器会逼出造假，就是这个意思。
+    """
+
+    ACCEPT = "accept"
+    REJECT = "reject"
+
+
 @dataclass(frozen=True)
 class Finding:
     claim_id: str
     """必须是候选清单里某个 Claim 的编号，不是说法原文。"""
 
+    verdict: Verdict
     evidence_ids: tuple[str, ...]
     confidence: Confidence
     rationale: str = ""
     """为什么采信（或否掉）这个说法的取舍说明。
 
-    当这个说法有反驳证据时，必须写 —— 反驳证据引用了却不解释为何仍站得住，
+    当这个说法存在与 verdict 相反方向的证据时，必须写 ——
+    例如你 accept 了 C4 却引用了反驳 C4 的证据，却不说为什么，
     等于把矛盾塞进报告让读的人自己猜。空着会被 validate 拦下。
     """
 
@@ -90,6 +106,9 @@ def validate(report: Report, evidence: list[Evidence]) -> list[str]:
         errors.append(f"root_cause_id={report.root_cause_id} 不在候选清单里，根因不能凭空冒出来")
 
     # ---- 2. 引证纪律：支持要引全，反驳更要引 ----
+    #    accept 时"有利"是支持证据、"不利"是反驳证据；reject 时正好反过来。
+    #    两边规则完全对称：有利的必须引全（不能空口），不利的必须引（不能只挑有利的），
+    #    引了不利证据就必须在 rationale 里解释取舍。
     for finding in report.findings:
         if finding.claim_id not in claims_by_id:
             continue
@@ -101,24 +120,34 @@ def validate(report: Report, evidence: list[Evidence]) -> list[str]:
         supported = [ev.evidence_id for ev in related if ev.stance is Stance.SUPPORTS]
         refuted = [ev.evidence_id for ev in related if ev.stance is Stance.REFUTES]
 
-        if not supported:
-            errors.append(f"说法{label(finding.claim_id)}没有任何支持它的证据，只有反驳")
+        accepting = finding.verdict is Verdict.ACCEPT
+        favorable, unfavorable = (supported, refuted) if accepting else (refuted, supported)
+        fav_word = "支持" if accepting else "反驳"
+        unfav_word = "反驳" if accepting else "支持"
+        action = "采信" if accepting else "否掉"
+        name = label(finding.claim_id)
 
-        missing = [e for e in supported if e not in finding.evidence_ids]
+        if not favorable:
+            errors.append(
+                f"说法{name}{action}却没有任何{fav_word}它的证据，"
+                + ("只有反驳" if accepting else "只有支持")
+            )
+
+        missing = [e for e in favorable if e not in finding.evidence_ids]
         if missing:
-            errors.append(f"说法{label(finding.claim_id)}漏引了支持它的证据：{missing}")
+            errors.append(f"说法{name}漏引了{fav_word}它的证据：{missing}")
 
-        # ★ 本文件最要紧的一条：反驳自己说法的证据必须一起引。
-        hiding = [e for e in refuted if e not in finding.evidence_ids]
+        # ★ 本文件最要紧的一条：与裁决相反方向的证据必须一起引，不能只挑有利的。
+        hiding = [e for e in unfavorable if e not in finding.evidence_ids]
         if hiding:
             errors.append(
-                f"说法{label(finding.claim_id)}有反驳证据 {hiding} 却没被引用 —— "
-                "只挑有利证据的结论不予接受，请说明为何仍采信该说法"
+                f"说法{name}有{unfav_word}证据 {hiding} 却没被引用 —— "
+                f"只挑有利证据的结论不予接受，请说明为何仍{action}该说法"
             )
-        elif refuted and not finding.rationale.strip():
+        elif unfavorable and not finding.rationale.strip():
             errors.append(
-                f"说法{label(finding.claim_id)}存在反驳证据 {refuted}，但 rationale 为空 —— "
-                "请说明为何仍采信该说法"
+                f"说法{name}存在{unfav_word}证据 {unfavorable}，但 rationale 为空 —— "
+                f"请说明为何仍{action}该说法"
             )
 
     # ---- 3. 每个候选说法都必须有交代 ----
@@ -127,6 +156,14 @@ def validate(report: Report, evidence: list[Evidence]) -> list[str]:
         if claim_id not in addressed:
             errors.append(
                 f"候选说法{label(claim_id)}既没给结论也没列入待定，被静默跳过了"
+            )
+
+    if report.root_cause_id and report.root_cause_id in claims_by_id:
+        accepted = {f.claim_id for f in report.findings if f.verdict is Verdict.ACCEPT}
+        if report.root_cause_id not in accepted:
+            errors.append(
+                f"root_cause_id={report.root_cause_id} 没有被任何 verdict=accept 的 finding 采信，"
+                "不能当根因"
             )
 
     if report.root_cause_id and not report.findings:
