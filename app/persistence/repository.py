@@ -1,0 +1,201 @@
+"""仓储层：任务 / 执行记录 / 事件的读写。
+
+为什么单独一层？
+API、后台调查、以后的崩溃恢复三处都要读同一批表。
+SQL 全收在这里，别处只调方法 —— 和你 Java 里的 Repository / Mapper 是同一个位置。
+
+每次调用开一个短事务：查完就关连接，不把数据库连接挂在后台任务上。
+"""
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import select, text
+from sqlalchemy.orm import sessionmaker
+
+from app.domain.enums import TERMINAL_TASK_STATUSES, TaskStatus
+from app.domain.report import Report
+from app.harness.execution_manager import ExecutionRecord
+from app.persistence.models import AgentTask, IncidentReport, TaskEvent, ToolExecution, utcnow
+
+
+def _naive_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.replace(microsecond=0).isoformat() + "Z" if dt else None
+
+
+def report_payload(report: Report) -> dict[str, Any]:
+    """把 Report 拍平成一个字典，存库和 API 返回都用它，保证两处口径一致。"""
+    return {
+        "service": report.service,
+        "root_cause_id": report.root_cause_id,
+        "claims": [{"claim_id": c.claim_id, "text": c.text} for c in report.candidate_claims],
+        "findings": [
+            {
+                "claim_id": f.claim_id,
+                "verdict": f.verdict.value,
+                "evidence_ids": list(f.evidence_ids),
+                "confidence": f.confidence.value,
+                "rationale": f.rationale,
+            }
+            for f in report.findings
+        ],
+        "open_claim_ids": list(report.open_claim_ids),
+    }
+
+
+class TaskRepository:
+    def __init__(self, session_factory: sessionmaker) -> None:
+        self._sf = session_factory
+
+    # ------------------------------------------------------------ 任务
+    def ping(self) -> bool:
+        try:
+            with self._sf() as session:
+                session.execute(text("SELECT 1"))
+            return True
+        except Exception:
+            return False
+
+    def create_task(self, task_id: str, *, service: str, symptom: str,
+                    title: str = "", environment: str = "local") -> None:
+        with self._sf() as session:
+            session.add(AgentTask(
+                id=task_id, title=title or symptom[:80], service=service,
+                environment=environment, symptom=symptom,
+                status=TaskStatus.CREATED.value,
+            ))
+            session.add(TaskEvent(
+                task_id=task_id, event_type="status_changed",
+                from_status=None, to_status=TaskStatus.CREATED.value,
+            ))
+            session.commit()
+
+    def set_status(self, task_id: str, to_status: TaskStatus, *,
+                   detail: str | None = None) -> None:
+        with self._sf() as session:
+            task = session.get(AgentTask, task_id)
+            if task is None:
+                raise KeyError(f"任务 {task_id} 不存在")
+            old = task.status
+            task.status = to_status.value
+            task.version += 1
+            task.finished_at = utcnow() if to_status in TERMINAL_TASK_STATUSES else None
+            session.add(TaskEvent(
+                task_id=task_id, event_type="status_changed",
+                from_status=old, to_status=to_status.value,
+                payload={"detail": detail} if detail else None,
+            ))
+            session.commit()
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._sf() as session:
+            row = session.get(AgentTask, task_id)
+            if row is None:
+                return None
+            return {
+                "id": row.id, "title": row.title, "service": row.service,
+                "environment": row.environment, "symptom": row.symptom,
+                "status": row.status, "created_by": row.created_by,
+                "version": row.version, "created_at": _iso(row.created_at),
+                "finished_at": _iso(row.finished_at),
+            }
+
+    def list_events(self, task_id: str) -> list[dict[str, Any]]:
+        with self._sf() as session:
+            rows = session.scalars(
+                select(TaskEvent).where(TaskEvent.task_id == task_id).order_by(TaskEvent.id)
+            ).all()
+            return [
+                {
+                    "id": r.id, "event_type": r.event_type,
+                    "from_status": r.from_status, "to_status": r.to_status,
+                    "payload": r.payload, "created_at": _iso(r.created_at),
+                }
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------ 执行记录
+    def start_execution(self, task_id: str, record: ExecutionRecord) -> None:
+        """执行之前先落一条 RUNNING 记录（文档 10.4：进程崩了它就是恢复的起点）。"""
+        with self._sf() as session:
+            session.add(ToolExecution(
+                task_id=task_id, execution_id=record.execution_id,
+                tool_name=record.tool_name, status=record.status.value,
+                input_json=record.arguments,
+                started_at=_naive_utc(record.started_at) or utcnow(),
+            ))
+            session.commit()
+
+    def finish_execution(self, task_id: str, record: ExecutionRecord) -> None:
+        with self._sf() as session:
+            row = session.get(ToolExecution, (task_id, record.execution_id))
+            if row is None:
+                return
+            row.status = record.status.value
+            row.error_code = record.error_code.value if record.error_code else None
+            row.message = record.message
+            row.output_json = record.output_json
+            row.finished_at = _naive_utc(record.finished_at)
+            row.duration_ms = record.duration_ms
+            row.version += 1
+            session.commit()
+
+    def list_executions(self, task_id: str) -> list[dict[str, Any]]:
+        with self._sf() as session:
+            rows = session.scalars(
+                select(ToolExecution).where(ToolExecution.task_id == task_id)
+                .order_by(ToolExecution.started_at, ToolExecution.execution_id)
+            ).all()
+            return [
+                {
+                    "task_id": r.task_id, "execution_id": r.execution_id,
+                    "tool_name": r.tool_name, "status": r.status,
+                    "error_code": r.error_code, "message": r.message,
+                    "input_json": r.input_json, "output_json": r.output_json,
+                    "started_at": _iso(r.started_at), "finished_at": _iso(r.finished_at),
+                    "duration_ms": r.duration_ms, "version": r.version,
+                }
+                for r in rows
+            ]
+
+    # ------------------------------------------------------------ 报告
+    def save_report(self, task_id: str, report: Report,
+                    meta: dict[str, Any] | None = None) -> None:
+        payload = report_payload(report)
+        with self._sf() as session:
+            session.add(IncidentReport(
+                task_id=task_id, service=report.service,
+                root_cause_id=report.root_cause_id,
+                claims_json=payload["claims"],
+                findings_json=payload["findings"],
+                open_claim_ids_json=payload["open_claim_ids"],
+                meta_json=meta,
+            ))
+            session.add(TaskEvent(
+                task_id=task_id, event_type="report_saved",
+                payload={"root_cause_id": report.root_cause_id},
+            ))
+            session.commit()
+
+    def get_report(self, task_id: str) -> dict[str, Any] | None:
+        with self._sf() as session:
+            row = session.scalar(
+                select(IncidentReport).where(IncidentReport.task_id == task_id)
+            )
+            if row is None:
+                return None
+            return {
+                "task_id": row.task_id, "service": row.service,
+                "root_cause_id": row.root_cause_id,
+                "claims": row.claims_json, "findings": row.findings_json,
+                "open_claim_ids": row.open_claim_ids_json, "meta": row.meta_json,
+                "created_at": _iso(row.created_at),
+            }

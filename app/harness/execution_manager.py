@@ -15,6 +15,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Protocol
 
 from app.domain.enums import ErrorCode, ExecutionStatus, ToolStatus
 from app.harness.budget import ExecutionBudget
@@ -22,6 +23,8 @@ from app.harness.policy_engine import PolicyEngine
 from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 from app.tools.base import ToolResult
+
+MAX_OUTPUT_CHARS = 4000
 
 
 def _now() -> datetime:
@@ -41,15 +44,29 @@ class ExecutionRecord:
     started_at: datetime = field(default_factory=_now)
     finished_at: datetime | None = None
     duration_ms: int | None = None
+    output_json: str | None = None
+    """工具返回数据的 JSON 摘要；太大只留前 MAX_OUTPUT_CHARS 字（文档 10.2）。"""
+
+
+class ExecutionStore(Protocol):
+    """执行记录的落库口子。ExecutionManager 只认这两个方法，不关心背后是 MySQL 还是内存。"""
+
+    def start_execution(self, task_id: str, record: ExecutionRecord) -> None: ...
+
+    def finish_execution(self, task_id: str, record: ExecutionRecord) -> None: ...
 
 
 class ExecutionManager:
     def __init__(self, registry: ToolRegistry, policy: PolicyEngine, budget: ExecutionBudget,
-                 control: TaskControl | None = None) -> None:
+                 control: TaskControl | None = None,
+                 store: ExecutionStore | None = None,
+                 task_id: str | None = None) -> None:
         self._registry = registry
         self._policy = policy
         self._budget = budget
         self._control = control
+        self._store = store
+        self._task_id = task_id
         self._records: list[ExecutionRecord] = []
 
     @property
@@ -66,6 +83,8 @@ class ExecutionManager:
         )
         # 先记账再执行：执行途中进程崩了，账本上至少留着一条 RUNNING（文档 10.4 的对账起点）。
         self._records.append(record)
+        if self._store is not None and self._task_id:
+            self._store.start_execution(self._task_id, record)
 
         # ---- 0. 任务级控制：整单已超时或被取消，任何工具都不再执行（文档 9.7） ----
         stop = self._control.stop_reason() if self._control else None
@@ -137,12 +156,16 @@ class ExecutionManager:
             )
         return self._finish(record, result)
 
-    @staticmethod
-    def _finish(record: ExecutionRecord, result: ToolResult) -> ToolResult:
+    def _finish(self, record: ExecutionRecord, result: ToolResult) -> ToolResult:
         result.execution_id = record.execution_id     # 盖章
         record.status = ExecutionStatus(result.status.value)
         record.error_code = result.error_code
         record.message = result.message
         record.finished_at = _now()
         record.duration_ms = int((record.finished_at - record.started_at).total_seconds() * 1000)
+        if result.data is not None:
+            dumped = json.dumps(result.data, ensure_ascii=False, default=str)
+            record.output_json = dumped[:MAX_OUTPUT_CHARS]
+        if self._store is not None and self._task_id:
+            self._store.finish_execution(self._task_id, record)
         return result

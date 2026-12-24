@@ -28,7 +28,7 @@ from app.agent.loop import AgentLoop
 from app.domain.evidence import Claim, Evidence, Stance
 from app.domain.report import Confidence, Finding, Report, Verdict, validate
 from app.harness.budget import ExecutionBudget
-from app.harness.execution_manager import ExecutionRecord
+from app.harness.execution_manager import ExecutionRecord, ExecutionStore
 from app.harness.policy_engine import PolicyEngine
 from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
@@ -120,7 +120,9 @@ class Investigator:
     control: TaskControl | None = None
     """整单的时限与取消开关。不传就按 TASK_TIMEOUT_SECONDS 新建一个；传进来则调用方可随时 cancel()。"""
 
-    async def run(self, question: str, service: str = "order-service") -> InvestigationResult:
+    async def run(self, question: str, service: str = "order-service",
+                  task_id: str | None = None,
+                  store: ExecutionStore | None = None) -> InvestigationResult:
         control = self.control or TaskControl.from_env()
         stop = control.stop_reason()
         if stop:
@@ -139,7 +141,8 @@ class Investigator:
             )
 
         loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget,
-                         policy=self.policy, control=control)
+                         policy=self.policy, control=control,
+                         store=store, task_id=task_id)
         outcome = await loop.investigate(question, system_extra=self._rules(claims))
 
         repairs = 0                 # 总共改了几次报告

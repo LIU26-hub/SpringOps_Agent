@@ -27,6 +27,30 @@ class ToolStatus(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class TaskStatus(str, Enum):
+    """一次调查任务的状态（文档 6.3 的表）。
+
+    和 ExecutionStatus 是两套状态机：任务 RUNNING 时，某条工具执行完全可以是
+    FAILED 或 DENIED。两者混用会让"任务失败了"和"某次查询失败了"分不清。
+    """
+
+    CREATED = "CREATED"
+    RUNNING = "RUNNING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    TIMEOUT = "TIMEOUT"
+    CANCELLED = "CANCELLED"
+
+
+TERMINAL_TASK_STATUSES: frozenset[TaskStatus] = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.TIMEOUT,
+    TaskStatus.CANCELLED,
+})
+
+
 class ExecutionStatus(str, Enum):
     """一次工具执行记录（ExecutionRecord）的状态，对应文档 10.3 / 10.4。
 

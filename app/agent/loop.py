@@ -14,7 +14,7 @@ from typing import Any
 from app.agent.llm_client import LLMClient, LLMResponse
 from app.domain.enums import ToolStatus
 from app.harness.budget import ExecutionBudget
-from app.harness.execution_manager import ExecutionManager, ExecutionRecord
+from app.harness.execution_manager import ExecutionManager, ExecutionRecord, ExecutionStore
 from app.harness.policy_engine import PolicyEngine
 from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
@@ -44,13 +44,18 @@ class AgentLoop:
     budget: ExecutionBudget
     policy: PolicyEngine | None = None
     control: TaskControl | None = None
+    store: ExecutionStore | None = None
+    task_id: str | None = None
+    """给了 store 和 task_id，每次工具调用都会落一条执行记录到数据库。"""
 
     def __post_init__(self) -> None:
         if self.policy is None:
             # 不传策略 = 放开注册表里全部工具（兼容旧调用）；正式入口应该显式传 PolicyEngine.of(...)
             self.policy = PolicyEngine(frozenset(self.registry.allowed_names))
-        self.execution_manager = ExecutionManager(self.registry, self.policy, self.budget,
-                                                  control=self.control)
+        self.execution_manager = ExecutionManager(
+            self.registry, self.policy, self.budget, control=self.control,
+            store=self.store, task_id=self.task_id,
+        )
 
     async def investigate(self, question: str, system_extra: str = "") -> LoopOutcome:
         messages: list[dict[str, Any]] = [
