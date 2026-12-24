@@ -16,6 +16,7 @@ from app.domain.enums import ToolStatus
 from app.harness.budget import ExecutionBudget
 from app.harness.execution_manager import ExecutionManager, ExecutionRecord
 from app.harness.policy_engine import PolicyEngine
+from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 
 SYSTEM_PROMPT = (
@@ -42,12 +43,14 @@ class AgentLoop:
     registry: ToolRegistry
     budget: ExecutionBudget
     policy: PolicyEngine | None = None
+    control: TaskControl | None = None
 
     def __post_init__(self) -> None:
         if self.policy is None:
             # 不传策略 = 放开注册表里全部工具（兼容旧调用）；正式入口应该显式传 PolicyEngine.of(...)
             self.policy = PolicyEngine(frozenset(self.registry.allowed_names))
-        self.execution_manager = ExecutionManager(self.registry, self.policy, self.budget)
+        self.execution_manager = ExecutionManager(self.registry, self.policy, self.budget,
+                                                  control=self.control)
 
     async def investigate(self, question: str, system_extra: str = "") -> LoopOutcome:
         messages: list[dict[str, Any]] = [
@@ -68,9 +71,19 @@ class AgentLoop:
     async def _run(self, messages: list[dict[str, Any]]) -> LoopOutcome:
         tool_errors = 0
 
-        # 循环条件从"我写死的轮数"变成"预算还没花完"。
+        # 每轮问模型之前过两道关：任务级控制（整单超时/取消）和预算（轮数/token）。
         # start_round() 内部同时管轮数、token 两个上限，并且它会顺手加一次计数。
-        while self.budget.start_round():
+        while True:
+            stop = self.control.stop_reason() if self.control else None
+            if stop:
+                return LoopOutcome(
+                    answer=None, rounds=self.budget.rounds, stopped_by=stop,
+                    messages=messages, tool_errors=tool_errors, total_tokens=self.budget.tokens,
+                    execution_records=self.execution_manager.records,
+                )
+            if not self.budget.start_round():
+                break
+
             resp = await self.client.complete(messages, tools=self.registry.schemas())
             self.budget.record_tokens(resp.usage.get("total_tokens", 0))
 

@@ -4,11 +4,13 @@
 并且能断言"模型实际看到了什么" —— 真模型脚本做不到这一点。
 """
 
+import asyncio
 import json
 
 from app.agent.investigator import Investigator, _strip_fence
 from app.agent.llm_client import LLMResponse, ToolCall
 from app.harness.budget import ExecutionBudget
+from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 from app.tools.mock_log_tool import MockLogTool
 
@@ -107,16 +109,41 @@ class ScriptedClient:
         return self._responses.pop(0)
 
 
-def make_investigator(responses, **budget) -> tuple[Investigator, ScriptedClient]:
+class CancellingClient(ScriptedClient):
+    """第 N 次被调用时，模拟用户点了取消。"""
+
+    def __init__(self, responses: list[LLMResponse], control: TaskControl,
+                 cancel_at_call: int) -> None:
+        super().__init__(responses)
+        self._control = control
+        self._cancel_at_call = cancel_at_call
+
+    async def complete(self, messages, tools=None) -> LLMResponse:
+        if len(self.seen) == self._cancel_at_call:
+            self._control.cancel()
+        return await super().complete(messages, tools)
+
+
+class SlowScriptedClient(ScriptedClient):
+    """每次回复前先磨蹭一会儿，用来触发任务级超时。"""
+
+    async def complete(self, messages, tools=None) -> LLMResponse:
+        await asyncio.sleep(0.05)
+        return await super().complete(messages, tools)
+
+
+def make_investigator(responses, control: TaskControl | None = None, client=None,
+                      **budget) -> tuple[Investigator, ScriptedClient]:
     reg = ToolRegistry()
     reg.register(MockLogTool(dataset={"order-service": [
         {"ts": "10:08", "level": "ERROR", "message": "connection refused to redis:6379"},
     ]}))
-    client = ScriptedClient(responses)
+    client = client or ScriptedClient(responses)
     limits = {"max_rounds": 10, "max_tool_calls": 100, "max_calls_per_tool": 100,
               "max_total_tokens": 10 ** 9}
     limits.update(budget)
-    inv = Investigator(client=client, registry=reg, budget=ExecutionBudget(**limits))
+    inv = Investigator(client=client, registry=reg, budget=ExecutionBudget(**limits),
+                       control=control)
     return inv, client
 
 
@@ -319,6 +346,53 @@ async def test_failed_continuation_falls_back_to_last_validated_report():
     assert any("不是合法 JSON" in e for e in result.errors)
     assert len(result.repair_log) == 2
     assert client._responses == []
+
+
+async def test_cancelled_before_start_never_calls_the_model():
+    control = TaskControl()
+    control.cancel()
+    inv, client = make_investigator([text(CLAIMS_JSON)], control=control)
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "cancelled"
+    assert result.report is None
+    assert result.errors == ["任务已被取消"]
+    assert client.seen == []            # 一次模型调用都没发
+
+
+async def test_task_timeout_during_claims_stops_before_investigation():
+    control = TaskControl(timeout_seconds=0.02)
+    client = SlowScriptedClient([text(CLAIMS_JSON)])
+    inv, _ = make_investigator([], control=control, client=client)
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "timeout"
+    assert result.report is None
+    assert len(result.claims) == 2                # 已拿到的清单保留
+    assert any("总时限" in e for e in result.errors)
+    assert len(client.seen) == 1                  # 只调了一次模型（列清单），调查段没开始
+
+
+async def test_cancel_during_continuation_delivers_last_validated_report():
+    """续跑途中被取消 -> 沿用上一份通过校验的报告（它诚实地标着待定），不丢。"""
+    control = TaskControl()
+    responses = [
+        text(CLAIMS_JSON),
+        text(json.dumps(OPEN_REPORT, ensure_ascii=False)),
+        tool_call("query_logs", {"service": "order-service"}),
+    ]
+    client = CancellingClient(responses, control, cancel_at_call=2)
+    inv, _ = make_investigator([], control=control, client=client)
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "cancelled"
+    assert result.report is not None
+    assert result.report.open_claim_ids == ("C2",)
+    assert result.continuations == 1
+    assert result.open_history == [("C2",)]
+    # 取消后那次工具调用没被执行，但留下了 DENIED 记录
+    assert result.execution_records[0].status.value == "DENIED"
+    assert result.execution_records[0].error_code.value == "TASK_CANCELLED"
 
 
 def test_code_fence_is_stripped():

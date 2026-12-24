@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from app.domain.enums import ErrorCode, ExecutionStatus, ToolStatus
 from app.harness.budget import ExecutionBudget
 from app.harness.policy_engine import PolicyEngine
+from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 from app.tools.base import ToolResult
 
@@ -43,10 +44,12 @@ class ExecutionRecord:
 
 
 class ExecutionManager:
-    def __init__(self, registry: ToolRegistry, policy: PolicyEngine, budget: ExecutionBudget) -> None:
+    def __init__(self, registry: ToolRegistry, policy: PolicyEngine, budget: ExecutionBudget,
+                 control: TaskControl | None = None) -> None:
         self._registry = registry
         self._policy = policy
         self._budget = budget
+        self._control = control
         self._records: list[ExecutionRecord] = []
 
     @property
@@ -63,6 +66,14 @@ class ExecutionManager:
         )
         # 先记账再执行：执行途中进程崩了，账本上至少留着一条 RUNNING（文档 10.4 的对账起点）。
         self._records.append(record)
+
+        # ---- 0. 任务级控制：整单已超时或被取消，任何工具都不再执行（文档 9.7） ----
+        stop = self._control.stop_reason() if self._control else None
+        if stop:
+            code = ErrorCode.TASK_CANCELLED if self._control.cancelled else ErrorCode.TASK_TIMEOUT
+            return self._finish(record, ToolResult(
+                status=ToolStatus.DENIED, error_code=code, message=stop,
+            ))
 
         # ---- 1. 工具名白名单（注册表） ----
         tool = self._registry.lookup(tool_name)

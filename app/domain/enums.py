@@ -51,6 +51,8 @@ class ErrorCode(str, Enum):
     INVALID_ARGUMENTS = "INVALID_ARGUMENTS"    # 不可重试，修正参数后可再调
     POLICY_DENIED = "POLICY_DENIED"            # 不可重试，且必须进审计
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"        # 不可重试，任务要收尾
+    TASK_TIMEOUT = "TASK_TIMEOUT"              # 不可重试，整单超时，不再发起新调用
+    TASK_CANCELLED = "TASK_CANCELLED"          # 不可重试，调用方取消了任务
     TOOL_TIMEOUT = "TOOL_TIMEOUT"              # 看幂等性
     UPSTREAM_UNAVAILABLE = "UPSTREAM_UNAVAILABLE"  # 可有界重试
     UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"        # 先 reconcile，禁止直接重试

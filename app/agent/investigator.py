@@ -30,6 +30,7 @@ from app.domain.report import Confidence, Finding, Report, Verdict, validate
 from app.harness.budget import ExecutionBudget
 from app.harness.execution_manager import ExecutionRecord
 from app.harness.policy_engine import PolicyEngine
+from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 
 CLAIMS_PROMPT = (
@@ -116,8 +117,19 @@ class Investigator:
     """最多续跑几轮。续跑和重写共用同一个 budget：一个任务一本账。"""
     policy: PolicyEngine | None = None
     """任务允许调用哪些工具、单次调用最多等多久。不传就默认放开注册表里全部工具。"""
+    control: TaskControl | None = None
+    """整单的时限与取消开关。不传就按 TASK_TIMEOUT_SECONDS 新建一个；传进来则调用方可随时 cancel()。"""
 
     async def run(self, question: str, service: str = "order-service") -> InvestigationResult:
+        control = self.control or TaskControl.from_env()
+        stop = control.stop_reason()
+        if stop:
+            return InvestigationResult(
+                report=None, claims=[], errors=[stop],
+                stopped_by="cancelled" if control.cancelled else "timeout",
+                rounds=self.budget.rounds, total_tokens=self.budget.tokens,
+            )
+
         claims = await self._collect_claims(question)
         if not claims:
             return InvestigationResult(
@@ -127,7 +139,7 @@ class Investigator:
             )
 
         loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget,
-                         policy=self.policy)
+                         policy=self.policy, control=control)
         outcome = await loop.investigate(question, system_extra=self._rules(claims))
 
         repairs = 0                 # 总共改了几次报告
@@ -146,6 +158,11 @@ class Investigator:
 
         while True:
             if outcome.answer is None:
+                stop = control.stop_reason()
+                if stop:
+                    # 任务级超时/取消：和预算耗尽一样收尾；已有通过校验的报告就照交。
+                    return done(last_report, [stop] if last_report is None else [],
+                                "cancelled" if control.cancelled else "timeout")
                 # 预算耗尽时 _run 压根没给出答案，不是"报告写错了"。
                 # 如果之前已经有一份通过校验的报告（续跑途中预算用完），就交付它。
                 return done(last_report, [outcome.stopped_by] if last_report is None else [],
