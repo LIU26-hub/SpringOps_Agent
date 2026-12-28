@@ -15,6 +15,7 @@ venv/
 # --- 运行时产物 ---
 logs/
 *.log
+eval_results/
 .tmp_*
 
 # --- Office 临时锁文件（文档被 Word 打开时会自动生成，提交进去就是纯垃圾二进制）---

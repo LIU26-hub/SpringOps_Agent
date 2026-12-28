@@ -1,0 +1,143 @@
+"""评估集与打分逻辑的离线测试：假模型跑真实 runner，验证指标口径。"""
+
+import json
+
+from app.agent.llm_client import LLMResponse, ToolCall
+from app.evaluation.datasets.cases import CASES
+from app.evaluation.metrics import summarize
+from app.evaluation.runner import build_investigator, run_case, run_suite
+
+
+def text(content: str) -> LLMResponse:
+    return LLMResponse(content=content, tool_calls=[], finish_reason="stop",
+                       model="fake", usage={"total_tokens": 50},
+                       raw_message={"role": "assistant", "content": content})
+
+
+def tool_call(name: str, arguments: dict) -> LLMResponse:
+    args = json.dumps(arguments, ensure_ascii=False)
+    return LLMResponse(
+        content="", tool_calls=[ToolCall(id="call_1", name=name, arguments=args)],
+        finish_reason="tool_calls", model="fake", usage={"total_tokens": 50},
+        raw_message={"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": name, "arguments": args},
+        }]},
+    )
+
+
+class ScriptedClient:
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._responses = list(responses)
+
+    async def complete(self, messages, tools=None) -> LLMResponse:
+        return self._responses.pop(0)
+
+
+def scripted_report(case, claim: str, observation: str) -> list[LLMResponse]:
+    """一段最简单的模型脚本：列 1 条说法 -> 调一次日志工具 -> 交一份合格报告。"""
+    claims = json.dumps({"claims": [claim]}, ensure_ascii=False)
+    report = json.dumps({
+        "evidence": [{"evidence_id": "E1", "source": "query_logs",
+                      "observation": observation, "claim_id": "C1",
+                      "stance": "supports"}],
+        "findings": [{"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+                      "confidence": "high", "rationale": ""}],
+        "root_cause_id": "C1",
+        "open_claim_ids": [],
+    }, ensure_ascii=False)
+    return [text(claims), tool_call("query_logs", {"service": case.service}),
+            text(report)]
+
+
+def test_cases_are_well_formed():
+    assert len(CASES) >= 3
+    assert len({c.case_id for c in CASES}) == len(CASES)
+    for case in CASES:
+        assert case.symptom and case.expected_root_cause_terms
+        assert case.expected_evidence_terms
+        assert (case.service, "error_rate") in case.metrics or any(
+            s == case.service for s, _ in case.metrics)
+        assert case.logs.get(case.service)
+
+
+async def test_run_case_scores_hit_with_full_evidence_coverage():
+    case = CASES[0]
+    client = ScriptedClient(scripted_report(
+        case, "根因是 Redis 不可达",
+        "10:08 Unable to connect to redis: Connection refused",
+    ))
+
+    row = await run_case(case, client)
+
+    assert row.structure_ok is True
+    assert row.root_cause_hit is True
+    assert row.root_cause_id == "C1"
+    assert row.root_cause_claim == "根因是 Redis 不可达"
+    assert row.evidence_coverage == 1.0
+    assert row.tool_calls == 1
+    assert row.tokens == 150                        # 3 次模型调用 * 50
+    assert row.stopped_by == "validated"
+    assert row.rounds >= 2
+    assert row.duration_ms >= 0
+
+
+async def test_wrong_root_cause_and_partial_evidence_are_scored_fairly():
+    wrong = CASES[0]
+    row = await run_case(wrong, ScriptedClient(scripted_report(
+        wrong, "根因是数据库慢查询", "slow query took 1.9s",
+    )))
+    assert row.structure_ok is True
+    assert row.root_cause_hit is False
+    assert row.evidence_coverage == 0.0
+
+    # db_slow_query 有两个关键证据词：命中一个算 0.5
+    partial = CASES[1]
+    row2 = await run_case(partial, ScriptedClient(scripted_report(
+        partial, "数据库慢查询导致支付延迟", "slow query took 1.9s",
+    )))
+    assert row2.root_cause_hit is True
+    assert row2.evidence_coverage == 0.5
+
+
+async def test_no_report_counts_as_failure_not_skipped():
+    case = CASES[0]
+    row = await run_case(case, ScriptedClient([text("这不是 JSON")]))
+
+    assert row.structure_ok is False
+    assert row.root_cause_hit is None
+    assert row.root_cause_id is None
+    assert row.root_cause_claim == ""
+    assert row.evidence_coverage == 0.0
+    assert row.tool_calls == 0
+    assert row.stopped_by == "claims_failed"
+    summary = summarize([row])
+    assert summary["task_success_rate"] == 0.0
+    assert summary["root_cause_accuracy"] == 0.0
+
+
+async def test_run_suite_aggregates_metrics_across_cases():
+    clients = iter([
+        ScriptedClient(scripted_report(
+            CASES[0], "根因是 Redis 不可达", "redis: Connection refused")),
+        ScriptedClient(scripted_report(
+            CASES[1], "数据库慢查询导致支付延迟", "slow query took 1.9s")),
+    ])
+    rows = await run_suite([CASES[0], CASES[1]], lambda: next(clients))
+
+    summary = summarize(rows)
+    assert summary["cases"] == 2
+    assert summary["task_success_rate"] == 1.0
+    assert summary["root_cause_accuracy"] == 1.0
+    assert summary["evidence_coverage"] == 0.75      # (1.0 + 0.5) / 2
+    assert summary["avg_tool_calls"] == 1.0
+    assert summary["avg_tokens"] == 150.0
+    assert summarize([]) == {"cases": 0}
+
+
+def test_build_investigator_uses_case_specific_dataset():
+    investigator = build_investigator(CASES[0], ScriptedClient([]))
+    metrics_tool = investigator.registry.lookup("query_metrics")
+    logs_tool = investigator.registry.lookup("query_logs")
+    assert metrics_tool.dataset == CASES[0].metrics
+    assert logs_tool.dataset == CASES[0].logs
