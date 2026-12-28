@@ -41,6 +41,19 @@ CLAIMS_PROMPT = (
     "- 每条写成一句可以被数据判真伪的话，3 到 6 条。\n"
     "- 每条必须具体到可查证的组件或机制，例如“Redis 连接被拒绝”“数据库慢查询导致连接池耗尽”"
     "“OrderController 空指针异常”“实例内存不足被 OOM 重启”；\n"
+    "- 先从下列故障机制类别中选出与现象最相关的 3～6 类，避免漏掉真实方向：\n"
+    "  1) 应用代码异常：未捕获异常（NullPointerException、IllegalArgumentException 等）、"
+    "参数校验、业务逻辑异常；\n"
+    "  2) 数据库：慢查询、死锁/锁等待、事务阻塞、连接池耗尽；\n"
+    "  3) 缓存/Redis：连接被拒绝、命令超时；\n"
+    "  4) 运行时资源：CPU 饱和（含正则/热点代码）、Full GC 停顿、内存溢出/OOM、实例重启；\n"
+    "  5) 线程池与并发：线程池队列满/任务拒绝、消费者并发或订阅配置不足；\n"
+    "  6) 下游依赖：HTTP/RPC 超时、重试放大、熔断/降级；\n"
+    "  7) 消息队列：毒消息/反序列化失败、消费重试循环、消息堆积；\n"
+    "  8) 发布与配置变更：新版本回归、配置错误/变更、回滚；\n"
+    "- 不要只停留在“重启”“超时”“积压”这些表面现象，要列出可能造成它们的内部机制："
+    "例如现象是“实例重启”时，除了 OOM、探针失败、发布变更，也要考虑代码未捕获异常；"
+    "现象是“消息积压”时，除了并发不足、下游慢，也要考虑数据库死锁和毒消息重试。\n"
     "- 禁止“下游服务异常”“依赖故障”“资源不足”“代码有问题”这类笼统说法 —— "
     "它们覆盖太宽，任何一条证据都无法证明或推翻。\n"
     "- 只输出 JSON，不要解释文字，不要代码块标记："
@@ -136,7 +149,8 @@ class Investigator:
                 rounds=self.budget.rounds, total_tokens=self.budget.tokens,
             )
 
-        claims = await self._collect_claims(question)
+        prompt = f"目标服务：{service}\n故障现象：{question}"
+        claims = await self._collect_claims(prompt)
         if not claims:
             return InvestigationResult(
                 report=None, claims=[], errors=["没能得到候选说法清单"],
@@ -147,7 +161,7 @@ class Investigator:
         loop = AgentLoop(client=self.client, registry=self.registry, budget=self.budget,
                          policy=self.policy, control=control,
                          store=store, task_id=task_id)
-        outcome = await loop.investigate(question, system_extra=self._rules(claims))
+        outcome = await loop.investigate(prompt, system_extra=self._rules(claims))
 
         repairs = 0                 # 总共改了几次报告
         repairs_this_report = 0     # 当前这份报告已经改了几次（每份报告各有 max_repairs 次机会）

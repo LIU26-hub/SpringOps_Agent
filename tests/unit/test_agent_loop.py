@@ -69,7 +69,7 @@ def make_loop(client, max_rounds: int = 5, **overrides) -> AgentLoop:
     """造一个只放开某一个约束的循环。
 
     默认把其他预算全部调到几乎不可能触发。这不是啰嗦，是必须的：
-    如果 max_total_tokens 保持默认 20000，而你想测"轮数到 5 会不会停"，
+    如果 max_total_tokens 保持默认 25000，而你想测"轮数到 5 会不会停"，
     模型每次报 100 token 永远撞不到，但换成真实客户端每轮几千 token，
     先停下来的可能就是 token 那条 —— 你以为测的是轮数，其实测的是别的。
     """
@@ -83,6 +83,12 @@ def make_loop(client, max_rounds: int = 5, **overrides) -> AgentLoop:
     }
     limits.update(overrides)
     return AgentLoop(client=client, registry=registry, budget=ExecutionBudget(**limits))
+
+
+def test_default_token_budget_is_25000(monkeypatch):
+    monkeypatch.delenv("MAX_CONTEXT_TOKENS", raising=False)
+    assert ExecutionBudget().max_total_tokens == 25000
+    assert ExecutionBudget.from_env().max_total_tokens == 25000
 
 
 async def test_max_rounds_actually_stops_the_loop():

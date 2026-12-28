@@ -23,3 +23,8 @@ DEMO_LOGS = {
         {"ts": "10:09", "level": "WARN", "message": "slow query took 1.9s"},
     ],
 }
+
+# 演示场景里同期没有发布和代码变更，正好演示“空列表也是一条反证”
+DEMO_DEPLOYMENTS = {"order-service": []}
+
+DEMO_GIT_CHANGES = {"order-service": []}

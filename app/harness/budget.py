@@ -23,7 +23,7 @@ class ExecutionBudget:
     max_rounds: int = 12
     max_tool_calls: int = 30
     max_calls_per_tool: int = 8
-    max_total_tokens: int = 20000
+    max_total_tokens: int = 25000
 
     # ---- 已用量（记账区）----
     rounds: int = 0
@@ -41,7 +41,7 @@ class ExecutionBudget:
             max_rounds=_int_env("MAX_AGENT_ITERATIONS", 12),
             max_tool_calls=_int_env("MAX_TOOL_CALLS", 30),
             max_calls_per_tool=_int_env("MAX_CALLS_PER_TOOL", 8),
-            max_total_tokens=_int_env("MAX_CONTEXT_TOKENS", 20000),
+            max_total_tokens=_int_env("MAX_CONTEXT_TOKENS", 25000),
         )
 
     @property

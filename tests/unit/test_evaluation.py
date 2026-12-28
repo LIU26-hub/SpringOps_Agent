@@ -6,6 +6,7 @@ from app.agent.llm_client import LLMResponse, ToolCall
 from app.evaluation.datasets.cases import CASES
 from app.evaluation.metrics import summarize
 from app.evaluation.runner import build_investigator, run_case, run_suite
+from app.tools.base import METRIC_NAMES
 
 
 def text(content: str) -> LLMResponse:
@@ -51,7 +52,7 @@ def scripted_report(case, claim: str, observation: str) -> list[LLMResponse]:
 
 
 def test_cases_are_well_formed():
-    assert len(CASES) >= 3
+    assert 10 <= len(CASES) <= 15
     assert len({c.case_id for c in CASES}) == len(CASES)
     for case in CASES:
         assert case.symptom and case.expected_root_cause_terms
@@ -59,6 +60,32 @@ def test_cases_are_well_formed():
         assert (case.service, "error_rate") in case.metrics or any(
             s == case.service for s, _ in case.metrics)
         assert case.logs.get(case.service)
+        for _, metric in case.metrics:
+            assert metric in METRIC_NAMES, f"{case.case_id}: 指标 {metric} 不在工具白名单"
+    assert any(c.deployments for c in CASES), "至少要有部署回归类案例"
+    assert any(c.git_changes for c in CASES), "部署回归类案例应带代码提交记录"
+
+
+def test_every_case_expected_evidence_appears_in_its_dataset():
+    for case in CASES:
+        corpus = " ".join(
+            [str(e.get("message", "")) for entries in case.logs.values() for e in entries]
+            + [str(d.get("summary", "")) for entries in case.deployments.values() for d in entries]
+            + [str(g.get("message", "")) for entries in case.git_changes.values() for g in entries]
+        ).lower()
+        for term in case.expected_evidence_terms:
+            assert term.lower() in corpus, f"{case.case_id}: 预期证据 {term!r} 在数据里找不到"
+
+
+async def test_poison_message_case_accepts_paraphrased_root_cause():
+    case = next(c for c in CASES if c.case_id == "mq_poison_message")
+    row = await run_case(case, ScriptedClient(scripted_report(
+        case,
+        "消费者处理单条消息时发生未捕获异常并进入无限重试循环，同一条消息反复投递占满消费能力",
+        "MessageProcessingException: invalid JSON payload, retried 50000 times",
+    )))
+    assert row.root_cause_hit is True
+    assert row.evidence_coverage == 1.0
 
 
 async def test_run_case_scores_hit_with_full_evidence_coverage():
@@ -139,5 +166,18 @@ def test_build_investigator_uses_case_specific_dataset():
     investigator = build_investigator(CASES[0], ScriptedClient([]))
     metrics_tool = investigator.registry.lookup("query_metrics")
     logs_tool = investigator.registry.lookup("query_logs")
+    deployments_tool = investigator.registry.lookup("query_deployments")
+    git_tool = investigator.registry.lookup("query_git_changes")
     assert metrics_tool.dataset == CASES[0].metrics
     assert logs_tool.dataset == CASES[0].logs
+    assert deployments_tool.dataset == {CASES[0].service: []}
+    assert git_tool.dataset == {CASES[0].service: []}
+    assert investigator.policy.allowed_tools == {
+        "query_metrics", "query_logs", "query_deployments", "query_git_changes"}
+
+
+def test_deployment_regression_case_mounts_change_records():
+    case = next(c for c in CASES if c.case_id == "deploy_regression_order")
+    investigator = build_investigator(case, ScriptedClient([]))
+    assert investigator.registry.lookup("query_deployments").dataset == case.deployments
+    assert investigator.registry.lookup("query_git_changes").dataset == case.git_changes

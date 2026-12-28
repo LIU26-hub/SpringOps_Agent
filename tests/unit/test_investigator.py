@@ -7,7 +7,7 @@
 import asyncio
 import json
 
-from app.agent.investigator import Investigator, _strip_fence
+from app.agent.investigator import CLAIMS_PROMPT, Investigator, _strip_fence
 from app.agent.llm_client import LLMResponse, ToolCall
 from app.harness.budget import ExecutionBudget
 from app.harness.task_control import TaskControl
@@ -163,6 +163,20 @@ async def test_valid_report_passes_without_any_repair():
     # 第 1 段不给工具（不许先查再编清单），第 2 段才给
     assert client.seen[0][1] is None
     assert client.seen[1][1] is not None
+
+
+async def test_model_is_told_target_service_in_question():
+    """模型必须知道目标服务名 —— 否则它会猜服务名，把预算烧在 NO_DATA 上。"""
+    inv, client = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(GOOD_REPORT, ensure_ascii=False)),
+    ])
+    await inv.run("账单任务积压", service="billing-service")
+
+    first_user = client.seen[0][0][1]
+    assert first_user["role"] == "user"
+    assert "billing-service" in first_user["content"]
+    assert "账单任务积压" in first_user["content"]
 
 
 async def test_non_json_answer_is_fed_back_and_repaired():
@@ -393,6 +407,19 @@ async def test_cancel_during_continuation_delivers_last_validated_report():
     # 取消后那次工具调用没被执行，但留下了 DENIED 记录
     assert result.execution_records[0].status.value == "DENIED"
     assert result.execution_records[0].error_code.value == "TASK_CANCELLED"
+
+
+def test_claims_prompt_covers_common_fault_mechanisms():
+    """候选清单阶段必须提醒模型覆盖各类内部机制，不能只停留在表面现象。"""
+    for keyword in (
+        "应用代码异常", "未捕获异常", "NullPointerException", "IllegalArgumentException",
+        "数据库", "慢查询", "死锁", "连接池耗尽",
+        "Redis", "CPU 饱和", "Full GC", "OOM",
+        "线程池", "下游依赖", "毒消息", "反序列化", "重试循环",
+        "发布与配置变更", "回滚",
+        "实例重启", "消息积压",
+    ):
+        assert keyword in CLAIMS_PROMPT, f"CLAIMS_PROMPT 缺少机制覆盖：{keyword}"
 
 
 def test_code_fence_is_stripped():

@@ -86,6 +86,17 @@ class AgentTool(ABC):
         return ToolStatus.UNKNOWN
 
 
+METRIC_NAMES = (
+    "error_rate",
+    "p95_latency_ms",
+    "pod_restart",
+    "cpu_usage_percent",
+    "memory_usage_percent",
+    "db_pool_pending",
+    "mq_backlog",
+)
+
+
 @dataclass
 class MockMetricsTool(AgentTool):
     """第 3 步用的假数据源：把第 2 步的 fake_query_metrics 正式化。
@@ -100,13 +111,15 @@ class MockMetricsTool(AgentTool):
     name: str = "query_metrics"
     description: str = (
         "查询 Spring Boot 服务的运行指标。仅支持白名单指标："
-        "error_rate（5xx 比例）、p95_latency_ms（P95 延迟）、pod_restart（实例重启次数）。"
+        "error_rate（5xx 比例）、p95_latency_ms（P95 延迟）、pod_restart（实例重启次数）、"
+        "cpu_usage_percent（CPU 使用率）、memory_usage_percent（内存使用率）、"
+        "db_pool_pending（等待数据库连接的线程数）、mq_backlog（消息队列积压条数）。"
     )
     input_schema: dict[str, Any] = field(default_factory=lambda: {
         "type": "object",
         "properties": {
             "service": {"type": "string", "description": "服务名，如 order-service"},
-            "metric": {"type": "string", "enum": ["error_rate", "p95_latency_ms", "pod_restart"]},
+            "metric": {"type": "string", "enum": list(METRIC_NAMES)},
             "window_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
         },
         "required": ["service", "metric", "window_minutes"],
@@ -127,7 +140,11 @@ class MockMetricsTool(AgentTool):
             # BusinessError：如实告知，让模型据此调整调查假设，而不是让它以为"一切正常"
             return ToolResult(
                 status=ToolStatus.NO_DATA,
-                message=f"指标 {metric} 不在 {service} 的白名单内，请改用其他指标或缩小范围",
+                message=(
+                    f"没有 {service} 的 {metric} 指标数据"
+                    "（可能该服务未采集此指标或指标名不在其白名单内），"
+                    "请确认服务名后改用其他指标或缩小范围"
+                ),
             )
         return ToolResult(
             status=ToolStatus.SUCCEEDED,

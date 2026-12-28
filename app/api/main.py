@@ -38,7 +38,9 @@ from app.harness.tool_registry import ToolRegistry
 from app.persistence.db import make_engine, make_session_factory
 from app.persistence.repository import TaskRepository
 from app.tools.base import MockMetricsTool
-from app.tools.demo_data import DEMO_LOGS, DEMO_METRICS
+from app.tools.demo_data import DEMO_DEPLOYMENTS, DEMO_GIT_CHANGES, DEMO_LOGS, DEMO_METRICS
+from app.tools.deploy_tool import MockDeploymentTool
+from app.tools.git_tool import MockGitTool
 from app.tools.mock_log_tool import MockLogTool
 
 load_dotenv()
@@ -69,6 +71,8 @@ def default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(MockMetricsTool(dataset=DEMO_METRICS))
     registry.register(MockLogTool(dataset=DEMO_LOGS))
+    registry.register(MockDeploymentTool(dataset=DEMO_DEPLOYMENTS))
+    registry.register(MockGitTool(dataset=DEMO_GIT_CHANGES))
     return registry
 
 
@@ -79,7 +83,7 @@ def default_investigator(task_id: str, repo: TaskRepository, control: TaskContro
         budget=ExecutionBudget.from_env(),
         max_continuations=1,
         policy=PolicyEngine.of(
-            "query_metrics", "query_logs",
+            "query_metrics", "query_logs", "query_deployments", "query_git_changes",
             max_retries=int(os.getenv("MAX_RETRIES", "2")),
         ),
         control=control,
