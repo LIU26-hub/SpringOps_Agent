@@ -19,10 +19,16 @@ from dataclasses import dataclass
 class PolicyEngine:
     allowed_tools: frozenset[str]
     tool_timeout_seconds: float = 15.0      # 文档 9.4 的初值：单次工具调用最多等 15 秒
+    max_retries: int = 2
+    """可重试错误（enums.RETRYABLE）最多再试几次。1 + max_retries = 总尝试次数。"""
+    retry_base_delay_seconds: float = 0.5
+    """第 1 次重试前等多久；之后每次翻倍（0.5s、1s、2s…），避免把上游打得更惨。"""
 
     @classmethod
-    def of(cls, *names: str, tool_timeout_seconds: float = 15.0) -> "PolicyEngine":
-        return cls(frozenset(names), tool_timeout_seconds)
+    def of(cls, *names: str, tool_timeout_seconds: float = 15.0,
+           max_retries: int = 2, retry_base_delay_seconds: float = 0.5) -> "PolicyEngine":
+        return cls(frozenset(names), tool_timeout_seconds,
+                   max_retries, retry_base_delay_seconds)
 
     def check(self, tool_name: str) -> str | None:
         """返回 None = 放行；返回字符串 = 拒绝理由（会回填给模型，也会记进执行记录）。"""

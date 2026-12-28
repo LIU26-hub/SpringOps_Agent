@@ -17,6 +17,8 @@
 和你 Java 里提交异步任务拿到 Future/任务 ID 是同一个套路。
 """
 
+import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Callable
@@ -30,6 +32,7 @@ from app.agent.llm_client import LLMClient
 from app.domain.enums import ExecutionStatus, TaskStatus
 from app.harness.budget import ExecutionBudget
 from app.harness.policy_engine import PolicyEngine
+from app.harness.recovery import RecoveryManager
 from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 from app.persistence.db import make_engine, make_session_factory
@@ -39,6 +42,8 @@ from app.tools.demo_data import DEMO_LOGS, DEMO_METRICS
 from app.tools.mock_log_tool import MockLogTool
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 InvestigatorFactory = Callable[[str, TaskRepository, TaskControl], Investigator]
 
@@ -60,16 +65,23 @@ class CreateIncidentResponse(BaseModel):
     status: str
 
 
-def default_investigator(task_id: str, repo: TaskRepository, control: TaskControl) -> Investigator:
+def default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(MockMetricsTool(dataset=DEMO_METRICS))
     registry.register(MockLogTool(dataset=DEMO_LOGS))
+    return registry
+
+
+def default_investigator(task_id: str, repo: TaskRepository, control: TaskControl) -> Investigator:
     return Investigator(
         client=LLMClient.from_env(),
-        registry=registry,
+        registry=default_registry(),
         budget=ExecutionBudget.from_env(),
         max_continuations=1,
-        policy=PolicyEngine.of("query_metrics", "query_logs"),
+        policy=PolicyEngine.of(
+            "query_metrics", "query_logs",
+            max_retries=int(os.getenv("MAX_RETRIES", "2")),
+        ),
         control=control,
     )
 
@@ -101,7 +113,14 @@ def create_app(engine=None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         eng = engine or make_engine()
-        app.state.repo = TaskRepository(make_session_factory(eng))
+        r = TaskRepository(make_session_factory(eng))
+        app.state.repo = r
+        # 启动先收尾上一个进程留下的半截任务；恢复失败不拦服务启动（/health/ready 会暴露库问题）
+        try:
+            app.state.recovery = await RecoveryManager(default_registry(), r).recover()
+        except Exception as exc:  # noqa: BLE001
+            app.state.recovery = None
+            logger.warning("启动恢复失败：%s: %s", type(exc).__name__, exc)
         yield
 
     app = FastAPI(title="SpringOps Agent", lifespan=lifespan)

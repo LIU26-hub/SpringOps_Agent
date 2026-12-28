@@ -13,7 +13,12 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
 
-from app.domain.enums import TERMINAL_TASK_STATUSES, TaskStatus
+from app.domain.enums import (
+    TERMINAL_TASK_STATUSES,
+    ErrorCode,
+    ExecutionStatus,
+    TaskStatus,
+)
 from app.domain.report import Report
 from app.harness.execution_manager import ExecutionRecord
 from app.persistence.models import AgentTask, IncidentReport, TaskEvent, ToolExecution, utcnow
@@ -29,6 +34,27 @@ def _naive_utc(dt: datetime | None) -> datetime | None:
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.replace(microsecond=0).isoformat() + "Z" if dt else None
+
+
+def _task_dict(row: AgentTask) -> dict[str, Any]:
+    return {
+        "id": row.id, "title": row.title, "service": row.service,
+        "environment": row.environment, "symptom": row.symptom,
+        "status": row.status, "created_by": row.created_by,
+        "version": row.version, "created_at": _iso(row.created_at),
+        "finished_at": _iso(row.finished_at),
+    }
+
+
+def _execution_dict(r: ToolExecution) -> dict[str, Any]:
+    return {
+        "task_id": r.task_id, "execution_id": r.execution_id,
+        "tool_name": r.tool_name, "status": r.status, "attempt": r.attempt,
+        "error_code": r.error_code, "message": r.message,
+        "input_json": r.input_json, "output_json": r.output_json,
+        "started_at": _iso(r.started_at), "finished_at": _iso(r.finished_at),
+        "duration_ms": r.duration_ms, "version": r.version,
+    }
 
 
 def report_payload(report: Report) -> dict[str, Any]:
@@ -98,15 +124,17 @@ class TaskRepository:
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._sf() as session:
             row = session.get(AgentTask, task_id)
-            if row is None:
-                return None
-            return {
-                "id": row.id, "title": row.title, "service": row.service,
-                "environment": row.environment, "symptom": row.symptom,
-                "status": row.status, "created_by": row.created_by,
-                "version": row.version, "created_at": _iso(row.created_at),
-                "finished_at": _iso(row.finished_at),
-            }
+            return _task_dict(row) if row is not None else None
+
+    def list_unfinished_tasks(self) -> list[dict[str, Any]]:
+        """所有还没到终态的任务 —— 崩溃恢复时它们不可能再有人推进。"""
+        with self._sf() as session:
+            rows = session.scalars(
+                select(AgentTask)
+                .where(AgentTask.status.not_in([s.value for s in TERMINAL_TASK_STATUSES]))
+                .order_by(AgentTask.created_at, AgentTask.id)
+            ).all()
+            return [_task_dict(r) for r in rows]
 
     def list_events(self, task_id: str) -> list[dict[str, Any]]:
         with self._sf() as session:
@@ -129,6 +157,7 @@ class TaskRepository:
             session.add(ToolExecution(
                 task_id=task_id, execution_id=record.execution_id,
                 tool_name=record.tool_name, status=record.status.value,
+                attempt=record.attempt,
                 input_json=record.arguments,
                 started_at=_naive_utc(record.started_at) or utcnow(),
             ))
@@ -140,6 +169,7 @@ class TaskRepository:
             if row is None:
                 return
             row.status = record.status.value
+            row.attempt = record.attempt
             row.error_code = record.error_code.value if record.error_code else None
             row.message = record.message
             row.output_json = record.output_json
@@ -154,17 +184,36 @@ class TaskRepository:
                 select(ToolExecution).where(ToolExecution.task_id == task_id)
                 .order_by(ToolExecution.started_at, ToolExecution.execution_id)
             ).all()
-            return [
-                {
-                    "task_id": r.task_id, "execution_id": r.execution_id,
-                    "tool_name": r.tool_name, "status": r.status,
-                    "error_code": r.error_code, "message": r.message,
-                    "input_json": r.input_json, "output_json": r.output_json,
-                    "started_at": _iso(r.started_at), "finished_at": _iso(r.finished_at),
-                    "duration_ms": r.duration_ms, "version": r.version,
-                }
-                for r in rows
-            ]
+            return [_execution_dict(r) for r in rows]
+
+    def list_running_executions(self) -> list[dict[str, Any]]:
+        """跨任务找出所有还停在 RUNNING 的执行记录 —— 崩溃恢复的入口。"""
+        with self._sf() as session:
+            rows = session.scalars(
+                select(ToolExecution)
+                .where(ToolExecution.status == ExecutionStatus.RUNNING.value)
+                .order_by(ToolExecution.started_at, ToolExecution.execution_id)
+            ).all()
+            return [_execution_dict(r) for r in rows]
+
+    def update_execution_outcome(self, task_id: str, execution_id: str, *,
+                                 status: ExecutionStatus,
+                                 error_code: ErrorCode | None = None,
+                                 message: str | None = None,
+                                 finished_at: datetime | None = None) -> bool:
+        """对账专用：改写一条已存在执行记录的状态。找不到返回 False。"""
+        with self._sf() as session:
+            row = session.get(ToolExecution, (task_id, execution_id))
+            if row is None:
+                return False
+            row.status = status.value
+            row.error_code = error_code.value if error_code else None
+            row.message = message
+            if finished_at is not None:
+                row.finished_at = _naive_utc(finished_at)
+            row.version += 1
+            session.commit()
+            return True
 
     # ------------------------------------------------------------ 报告
     def save_report(self, task_id: str, report: Report,

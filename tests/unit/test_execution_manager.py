@@ -51,8 +51,7 @@ class BoomTool(AgentTool):
         raise RuntimeError("boom")
 
 
-def make_manager(tools=(), allowed=(), timeout: float = 15.0,
-                 **budget) -> ExecutionManager:
+def make_manager(tools=(), allowed=(), timeout: float = 15.0, **budget) -> ExecutionManager:
     registry = ToolRegistry()
     for tool in tools:
         registry.register(tool)
@@ -61,7 +60,9 @@ def make_manager(tools=(), allowed=(), timeout: float = 15.0,
     limits.update(budget)
     return ExecutionManager(
         registry=registry,
-        policy=PolicyEngine.of(*allowed, tool_timeout_seconds=timeout),
+        # 测试里不为退避真等：只关心重试次数和分类
+        policy=PolicyEngine.of(*allowed, tool_timeout_seconds=timeout,
+                               retry_base_delay_seconds=0.0),
         budget=ExecutionBudget(**limits),
     )
 
@@ -134,7 +135,8 @@ async def test_loop_survives_tool_timeout_and_keeps_going():
         registry=registry,
         budget=ExecutionBudget(max_rounds=5, max_tool_calls=10, max_calls_per_tool=10,
                                max_total_tokens=10 ** 9),
-        policy=PolicyEngine.of("slow_query", tool_timeout_seconds=0.05),
+        policy=PolicyEngine.of("slow_query", tool_timeout_seconds=0.05,
+                               retry_base_delay_seconds=0.0),
     )
     outcome = await loop.investigate("查一下")
 

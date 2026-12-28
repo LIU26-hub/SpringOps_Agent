@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Protocol
 
-from app.domain.enums import ErrorCode, ExecutionStatus, ToolStatus
+from app.domain.enums import RETRYABLE, ErrorCode, ExecutionStatus, ToolStatus
 from app.harness.budget import ExecutionBudget
 from app.harness.policy_engine import PolicyEngine
 from app.harness.task_control import TaskControl
@@ -44,6 +44,8 @@ class ExecutionRecord:
     started_at: datetime = field(default_factory=_now)
     finished_at: datetime | None = None
     duration_ms: int | None = None
+    attempt: int = 1
+    """这是第几次尝试（1 起步）。可重试错误会重跑，次数就是它。"""
     output_json: str | None = None
     """工具返回数据的 JSON 摘要；太大只留前 MAX_OUTPUT_CHARS 字（文档 10.2）。"""
 
@@ -137,27 +139,43 @@ class ExecutionManager:
                 message=denial,
             ))
 
-        # ---- 5. 限时执行 ----
+        # ---- 5. 限时执行（可重试错误才重试，退避逐次翻倍） ----
         timeout = self._policy.tool_timeout_seconds
+        max_attempts = 1 + max(0, self._policy.max_retries)
+        for attempt in range(1, max_attempts + 1):
+            record.attempt = attempt
+            result = await self._run_once(tool, args, tool_name, timeout)
+            if result.error_code not in RETRYABLE or attempt == max_attempts:
+                break
+            if self._control and self._control.stop_reason():
+                break
+            await asyncio.sleep(self._policy.retry_base_delay_seconds * (2 ** (attempt - 1)))
+            if self._control and self._control.stop_reason():
+                break
+        return self._finish(record, result)
+
+    @staticmethod
+    async def _run_once(tool, args: dict, tool_name: str, timeout: float) -> ToolResult:
         try:
-            result = await asyncio.wait_for(tool.execute(**args), timeout=timeout)
+            return await asyncio.wait_for(tool.execute(**args), timeout=timeout)
         except asyncio.TimeoutError:
-            result = ToolResult(
+            return ToolResult(
                 status=ToolStatus.TIMEOUT,
                 error_code=ErrorCode.TOOL_TIMEOUT,
                 message=f"工具 {tool_name} 执行超过 {timeout} 秒，已终止；可缩小查询范围或换用其他工具",
             )
         except Exception as exc:            # noqa: BLE001
             # 工具内部炸了不能带崩整个任务：降级成一条消息回去，堆栈不进上下文（文档 14.4）。
-            result = ToolResult(
+            return ToolResult(
                 status=ToolStatus.FAILED,
                 error_code=ErrorCode.INTERNAL_ERROR,
                 message=f"工具执行异常：{type(exc).__name__}",
             )
-        return self._finish(record, result)
 
     def _finish(self, record: ExecutionRecord, result: ToolResult) -> ToolResult:
         result.execution_id = record.execution_id     # 盖章
+        if record.attempt > 1 and result.message:
+            result.message = f"{result.message}（已尝试 {record.attempt} 次）"
         record.status = ExecutionStatus(result.status.value)
         record.error_code = result.error_code
         record.message = result.message

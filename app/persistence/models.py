@@ -14,7 +14,7 @@ evidence（证据表）等报告对象带上证据原文后再加，不提前建
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.persistence.db import Base
@@ -50,6 +50,7 @@ class ToolExecution(Base):
     execution_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tool_name: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(32))
+    attempt: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_json: Mapped[str] = mapped_column(Text)
