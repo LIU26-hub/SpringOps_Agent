@@ -155,6 +155,13 @@ def create_app(engine=None,
         # 启动先收尾上一个进程留下的半截任务；恢复失败不拦服务启动（/health/ready 会暴露库问题）
         try:
             app.state.recovery = await RecoveryManager(registry, r).recover()
+            recovered = app.state.recovery
+            if recovered.reconciled or recovered.tasks_failed:
+                logger.info(
+                    "启动恢复完成：对账 %d 条（需人工核查 %d 条），标记失败任务 %d 个",
+                    len(recovered.reconciled), len(recovered.needs_manual),
+                    len(recovered.tasks_failed),
+                )
         except Exception as exc:  # noqa: BLE001
             app.state.recovery = None
             logger.warning("启动恢复失败：%s: %s", type(exc).__name__, exc)

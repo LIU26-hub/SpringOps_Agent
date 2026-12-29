@@ -1,5 +1,6 @@
 """崩溃恢复的离线测试（第 3 步第 3 小步）：RecoveryManager + API 启动扫描。"""
 
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
@@ -23,12 +24,14 @@ class ConfirmTool(AgentTool):
 
     def __init__(self) -> None:
         self.executed = 0
+        self.reconciled = 0
 
     async def execute(self, **kwargs):
         self.executed += 1
         return ToolResult(status=ToolStatus.SUCCEEDED)
 
     async def reconcile(self, payload: dict) -> ToolStatus:
+        self.reconciled += 1
         return ToolStatus.SUCCEEDED
 
 
@@ -39,6 +42,21 @@ class NotifyTool(AgentTool):
 
     async def execute(self, **kwargs):
         return ToolResult(status=ToolStatus.SUCCEEDED)
+
+
+class GatedConfirmTool(ConfirmTool):
+    """reconcile 卡在闸门上，方便测试模拟两个恢复 Worker 同时启动。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def reconcile(self, payload: dict) -> ToolStatus:
+        self.reconciled += 1
+        self.entered.set()
+        await self.release.wait()
+        return ToolStatus.SUCCEEDED
 
 
 def make_engine():
@@ -159,6 +177,52 @@ async def test_created_task_is_failed_but_finished_task_is_left_alone():
     assert done["status"] == "COMPLETED"
     assert done["version"] == 3
     assert repo.list_events("task_done") == done_events
+
+
+async def test_two_workers_recovering_same_task_only_one_processes_execution():
+    repo = make_repo()
+    seed_crash(repo, "task_race", "write_report")
+    first_tool = GatedConfirmTool()
+    second_tool = ConfirmTool()
+
+    first = asyncio.create_task(
+        RecoveryManager(make_registry(first_tool), repo).recover()
+    )
+    await asyncio.wait_for(first_tool.entered.wait(), timeout=1)
+
+    second_report = await RecoveryManager(make_registry(second_tool), repo).recover()
+    first_tool.release.set()
+    first_report = await asyncio.wait_for(first, timeout=1)
+
+    assert first_tool.reconciled == 1
+    assert second_tool.reconciled == 0
+    assert first_tool.executed == 0 and second_tool.executed == 0
+    assert [r.claimed for r in first_report.reconciled] == [True]
+    assert first_report.reconciled[0].status is ExecutionStatus.SUCCEEDED
+    assert second_report.reconciled == []
+    assert first_report.tasks_failed == []
+    assert second_report.tasks_failed == ["task_race"]
+
+    saved = repo.list_executions("task_race")[0]
+    assert saved["status"] == "SUCCEEDED"
+    events = repo.list_events("task_race")
+    failed_events = [
+        e for e in events
+        if e["event_type"] == "status_changed" and e["to_status"] == "FAILED"
+    ]
+    assert len(failed_events) == 1
+
+
+def test_mark_task_failed_if_unfinished_never_overwrites_terminal_task():
+    repo = make_repo()
+    repo.create_task("task_done", service="order-service", symptom="已经完成")
+    repo.set_status("task_done", TaskStatus.RUNNING)
+    repo.set_status("task_done", TaskStatus.COMPLETED)
+    events_before = repo.list_events("task_done")
+
+    assert repo.mark_task_failed_if_unfinished("task_done", detail="不应覆盖") is False
+    assert repo.get_task("task_done")["status"] == "COMPLETED"
+    assert repo.list_events("task_done") == events_before
 
 
 async def test_api_startup_recovers_stuck_task_from_previous_process():

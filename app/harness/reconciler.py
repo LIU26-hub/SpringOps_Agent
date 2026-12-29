@@ -27,6 +27,7 @@ class ReconcileResult:
     status: ExecutionStatus
     needs_manual: bool
     reason: str
+    claimed: bool = True
 
 
 class Reconciler:
@@ -39,12 +40,20 @@ class Reconciler:
     async def reconcile(self, row: dict[str, Any]) -> ReconcileResult:
         task_id, execution_id, tool_name = row["task_id"], row["execution_id"], row["tool_name"]
 
-        # 第一步永远是 UNKNOWN：先落库，万一在对账途中又崩了，留下的也是 UNKNOWN 而不是 RUNNING
-        self._repo.update_execution_outcome(
+        # 第一步永远是 UNKNOWN：条件更新抢占处理权，先落库，
+        # 万一在对账途中又崩了，留下的也是 UNKNOWN 而不是 RUNNING。
+        claimed = self._repo.claim_running_execution(
             task_id, execution_id,
-            status=ExecutionStatus.UNKNOWN, error_code=ErrorCode.UNKNOWN_OUTCOME,
             message="进程重启后发现执行停在 RUNNING，结果未知，开始对账",
         )
+        if not claimed:
+            current = self._repo.get_execution(task_id, execution_id)
+            status = ExecutionStatus(current["status"]) if current else ExecutionStatus.UNKNOWN
+            return ReconcileResult(
+                task_id, execution_id, tool_name, status, False,
+                "未获得对账处理权：该执行记录已被其他 Worker 接管或已离开 RUNNING",
+                claimed=False,
+            )
 
         tool = self._registry.lookup(tool_name)
         if tool is None:

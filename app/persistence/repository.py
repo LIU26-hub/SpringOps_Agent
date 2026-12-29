@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import sessionmaker
 
 from app.domain.enums import (
@@ -221,6 +221,43 @@ class TaskRepository:
             row = session.get(AgentTask, task_id)
             return _task_dict(row) if row is not None else None
 
+    def mark_task_failed_if_unfinished(self, task_id: str, *, detail: str) -> bool:
+        """启动恢复专用：只有还没到终态的任务才能被改成 FAILED。
+
+        条件更新 + version 乐观锁避免两个恢复 Worker 同时给同一任务写两次终态事件，
+        也避免恢复扫描和后台调查并发时把刚完成的任务覆盖成 FAILED。
+        """
+        terminal = [s.value for s in TERMINAL_TASK_STATUSES]
+        with self._sf() as session:
+            row = session.get(AgentTask, task_id)
+            if row is None or row.status in terminal:
+                return False
+            old_status, version = row.status, row.version
+            result = session.execute(
+                update(AgentTask)
+                .where(
+                    AgentTask.id == task_id,
+                    AgentTask.status == old_status,
+                    AgentTask.status.not_in(terminal),
+                    AgentTask.version == version,
+                )
+                .values(
+                    status=TaskStatus.FAILED.value,
+                    version=version + 1,
+                    finished_at=utcnow(),
+                )
+            )
+            if result.rowcount != 1:
+                session.rollback()
+                return False
+            session.add(TaskEvent(
+                task_id=task_id, event_type="status_changed",
+                from_status=old_status, to_status=TaskStatus.FAILED.value,
+                payload={"detail": detail},
+            ))
+            session.commit()
+            return True
+
     def list_unfinished_tasks(self) -> list[dict[str, Any]]:
         """所有还没到终态的任务 —— 崩溃恢复时它们不可能再有人推进。"""
         with self._sf() as session:
@@ -290,6 +327,36 @@ class TaskRepository:
                 .order_by(ToolExecution.started_at, ToolExecution.execution_id)
             ).all()
             return [_execution_dict(r) for r in rows]
+
+    def claim_running_execution(self, task_id: str, execution_id: str, *,
+                                message: str) -> bool:
+        """原子抢占一条停在 RUNNING 的执行记录并先落成 UNKNOWN。
+
+        只有把 RUNNING 成功改成 UNKNOWN 的那个 Worker 返回 True，
+        拿到后续调用 reconcile() 钩子的处理权；其他 Worker 返回 False 并跳过。
+        """
+        with self._sf() as session:
+            result = session.execute(
+                update(ToolExecution)
+                .where(
+                    ToolExecution.task_id == task_id,
+                    ToolExecution.execution_id == execution_id,
+                    ToolExecution.status == ExecutionStatus.RUNNING.value,
+                )
+                .values(
+                    status=ExecutionStatus.UNKNOWN.value,
+                    error_code=ErrorCode.UNKNOWN_OUTCOME.value,
+                    message=message,
+                    version=ToolExecution.version + 1,
+                )
+            )
+            session.commit()
+            return result.rowcount == 1
+
+    def get_execution(self, task_id: str, execution_id: str) -> dict[str, Any] | None:
+        with self._sf() as session:
+            row = session.get(ToolExecution, (task_id, execution_id))
+            return _execution_dict(row) if row is not None else None
 
     def update_execution_outcome(self, task_id: str, execution_id: str, *,
                                  status: ExecutionStatus,

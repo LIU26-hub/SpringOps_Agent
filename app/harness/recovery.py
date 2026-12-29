@@ -15,7 +15,6 @@
 
 from dataclasses import dataclass, field
 
-from app.domain.enums import TaskStatus
 from app.harness.reconciler import ReconcileResult, Reconciler
 from app.harness.tool_registry import ToolRegistry
 from app.persistence.repository import TaskRepository
@@ -56,7 +55,7 @@ class RecoveryManager:
             if task_id in manual_by_task:
                 detail += ("；以下执行结果未知，需人工核查："
                            + "、".join(manual_by_task[task_id]))
-            self._repo.set_status(task_id, TaskStatus.FAILED, detail=detail)
-            report.tasks_failed.append(task_id)
+            if self._repo.mark_task_failed_if_unfinished(task_id, detail=detail):
+                report.tasks_failed.append(task_id)
 
         return report

@@ -92,6 +92,7 @@ async def test_reconcile_confirms_outcome_without_replaying_tool(tool_status, ex
 
     assert result.status is ExecutionStatus(expected)
     assert result.needs_manual is False
+    assert result.claimed is True
     assert tool.executed == 0                       # 绝不重放 execute
     assert len(tool.payloads) == 1
     payload = tool.payloads[0]
@@ -167,3 +168,30 @@ def test_update_execution_outcome_returns_false_for_missing_row():
     assert repo.update_execution_outcome(
         "task_x", "exec_9999", status=ExecutionStatus.UNKNOWN,
     ) is False
+
+
+async def test_two_workers_reconcile_same_execution_only_one_gets_ownership():
+    repo = make_repo()
+    row = make_stuck_row(repo)
+    first_tool = ReconcilingTool()
+    second_tool = ReconcilingTool()
+    first_registry = ToolRegistry()
+    first_registry.register(first_tool)
+    second_registry = ToolRegistry()
+    second_registry.register(second_tool)
+
+    first = await Reconciler(first_registry, repo).reconcile(row)
+    second = await Reconciler(second_registry, repo).reconcile(row)
+
+    assert first.claimed is True
+    assert second.claimed is False
+    assert second.needs_manual is False
+    assert second.status is ExecutionStatus.SUCCEEDED
+    assert "未获得对账处理权" in second.reason
+    assert len(first_tool.payloads) == 1
+    assert second_tool.payloads == []
+    assert first_tool.executed == 0
+    assert second_tool.executed == 0
+    saved = repo.list_executions("task_x")[0]
+    assert saved["status"] == "SUCCEEDED"
+    assert saved["version"] == 3                   # 抢占一次 + 对账确认一次
