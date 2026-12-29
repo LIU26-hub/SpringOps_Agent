@@ -26,7 +26,9 @@ CLAIMS = json.dumps({"claims": ["根因是 Redis 不可达"]}, ensure_ascii=Fals
 REPORT = {
     "evidence": [
         {"evidence_id": "E1", "source": "echo", "observation": "redis connection refused",
-         "claim_id": "C1", "stance": "supports"},
+         "claim_id": "C1", "stance": "supports",
+         "query": "service=order-service", "time_range": "最近 10 分钟",
+         "raw_ref": "exec_0001"},
     ],
     "findings": [
         {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
@@ -34,6 +36,12 @@ REPORT = {
     ],
     "root_cause_id": "C1",
     "open_claim_ids": [],
+    "timeline": [{"ts": "10:08", "event": "redis connection refused"}],
+    "recommendations": [
+        {"action": "检查 Redis 连接", "expected_effect": "恢复缓存访问",
+         "risk": "低", "rollback": "回滚配置"},
+    ],
+    "limitations": ["未检查网络层"],
 }
 
 
@@ -136,6 +144,24 @@ async def test_investigation_writes_task_executions_and_report_to_db():
     assert report["claims"][0]["text"] == "根因是 Redis 不可达"
     assert report["open_claim_ids"] == []
     assert report["meta"] == {"stopped_by": "validated"}
+    assert report["incident_summary"]["service"] == "order-service"
+    assert report["incident_summary"]["symptom"] == "5xx 升高"
+    assert report["incident_summary"]["time_range"]["start"] is not None
+    assert report["timeline"] == [{"ts": "10:08", "event": "redis connection refused"}]
+    assert report["recommendations"][0]["action"] == "检查 Redis 连接"
+    assert report["limitations"] == ["未检查网络层"]
+    assert report["hypotheses"][0]["status"] == "accepted"
+    assert report["evidence"][0]["evidence_id"] == "E1"
+    assert report["evidence"][0]["query"] == "service=order-service"
+    assert report["execution_trace"][0]["tool_name"] == "echo"
+    assert report["execution_trace"][0]["arguments"] == {"service": "order-service"}
+
+    evidence_rows = repo.list_evidence("task_01")
+    assert len(evidence_rows) == 1
+    assert evidence_rows[0]["evidence_id"] == "E1"
+    assert evidence_rows[0]["stance"] == "supports"
+    assert evidence_rows[0]["query"] == "service=order-service"
+    assert evidence_rows[0]["raw_ref"] == "exec_0001"
 
 
 async def test_denied_tool_call_is_persisted_with_its_error_code():

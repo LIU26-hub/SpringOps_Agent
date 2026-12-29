@@ -88,3 +88,12 @@ class Evidence:
 
     stance: Stance
     """相对于上面那句 claim，这条证据是支持还是反驳。"""
+
+    query: str = ""
+    """查询条件（如服务、指标、时间窗口），用于解释这条证据是怎么查出来的。"""
+
+    time_range: str = ""
+    """证据覆盖的时间范围。"""
+
+    raw_ref: str = ""
+    """原始数据引用（如 execution_id 或日志来源），便于回溯原文。"""

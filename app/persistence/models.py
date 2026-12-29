@@ -1,9 +1,9 @@
-"""四张表（文档 10.1 的精简落地）。
+"""任务、执行、事件、报告和证据五张表。
 
-为什么先只建这四张？
-agent_task / tool_execution / task_event / incident_report 就能回答
-"任务跑过没有、每一步花了多久、最后结论是什么" —— 这是持久化的最小闭环。
-evidence（证据表）等报告对象带上证据原文后再加，不提前建空表。
+为什么这样拆？
+agent_task / tool_execution / task_event / incident_report / evidence 就能回答
+"任务跑过没有、每一步花了多久、最后结论和依据是什么"。
+证据单独存表，方便后续评估、审计和按证据回溯原始工具调用。
 
 两个刻意的设计：
 1. 状态列存字符串（Enum 的 value），不存 Enum 对象 —— 换库、看表都直观。
@@ -87,5 +87,28 @@ class IncidentReport(Base):
     claims_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     findings_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
     open_claim_ids_json: Mapped[list[str]] = mapped_column(JSON)
+    timeline_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    recommendations_json: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    limitations_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     meta_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class EvidenceRecord(Base):
+    __tablename__ = "evidence"
+
+    task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("agent_task.id"), primary_key=True, index=True,
+    )
+    evidence_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(128))
+    observation: Mapped[str] = mapped_column(Text)
+    claim_id: Mapped[str] = mapped_column(String(32))
+    stance: Mapped[str] = mapped_column(String(32))
+    query_text: Mapped[str] = mapped_column(Text, default="")
+    time_range: Mapped[str] = mapped_column(Text, default="")
+    raw_ref: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

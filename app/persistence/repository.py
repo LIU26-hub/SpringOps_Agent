@@ -7,6 +7,7 @@ SQL 全收在这里，别处只调方法 —— 和你 Java 里的 Repository / 
 每次调用开一个短事务：查完就关连接，不把数据库连接挂在后台任务上。
 """
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,7 +22,14 @@ from app.domain.enums import (
 )
 from app.domain.report import Report
 from app.harness.execution_manager import ExecutionRecord
-from app.persistence.models import AgentTask, IncidentReport, TaskEvent, ToolExecution, utcnow
+from app.persistence.models import (
+    AgentTask,
+    EvidenceRecord,
+    IncidentReport,
+    TaskEvent,
+    ToolExecution,
+    utcnow,
+)
 
 
 def _naive_utc(dt: datetime | None) -> datetime | None:
@@ -74,7 +82,94 @@ def report_payload(report: Report) -> dict[str, Any]:
             for f in report.findings
         ],
         "open_claim_ids": list(report.open_claim_ids),
+        "evidence": [
+            {
+                "evidence_id": e.evidence_id,
+                "source": e.source,
+                "observation": e.observation,
+                "claim_id": e.claim_id,
+                "stance": e.stance.value,
+                "query": e.query,
+                "time_range": e.time_range,
+                "raw_ref": e.raw_ref,
+            }
+            for e in report.evidence
+        ],
+        "timeline": [dict(item) for item in report.timeline],
+        "recommendations": [dict(item) for item in report.recommendations],
+        "limitations": list(report.limitations),
     }
+
+
+def _evidence_dict(row: EvidenceRecord) -> dict[str, Any]:
+    return {
+        "evidence_id": row.evidence_id,
+        "source": row.source,
+        "observation": row.observation,
+        "claim_id": row.claim_id,
+        "stance": row.stance,
+        "query": row.query_text,
+        "time_range": row.time_range,
+        "raw_ref": row.raw_ref,
+        "created_at": _iso(row.created_at),
+    }
+
+
+def _parse_arguments(raw: str | None) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+
+
+def _execution_trace_dict(row: ToolExecution) -> dict[str, Any]:
+    return {
+        "execution_id": row.execution_id,
+        "tool_name": row.tool_name,
+        "arguments": _parse_arguments(row.input_json),
+        "status": row.status,
+        "error_code": row.error_code,
+        "message": row.message,
+        "attempt": row.attempt,
+        "started_at": _iso(row.started_at),
+        "finished_at": _iso(row.finished_at),
+        "duration_ms": row.duration_ms,
+    }
+
+
+def _build_hypotheses(
+    claims: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    open_claim_ids: list[str],
+) -> list[dict[str, Any]]:
+    findings_by_id = {
+        str(item.get("claim_id")): item for item in findings if isinstance(item, dict)
+    }
+    open_ids = set(open_claim_ids)
+    hypotheses: list[dict[str, Any]] = []
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        claim_id = str(claim.get("claim_id") or "")
+        finding = findings_by_id.get(claim_id)
+        if finding is not None:
+            status = "accepted" if finding.get("verdict") == "accept" else "rejected"
+        elif claim_id in open_ids:
+            status = "open"
+        else:
+            status = "untested"
+        hypotheses.append({
+            "claim_id": claim_id,
+            "text": str(claim.get("text") or ""),
+            "status": status,
+            "verdict": finding.get("verdict") if finding else None,
+            "confidence": finding.get("confidence") if finding else None,
+            "evidence_ids": list(finding.get("evidence_ids") or []) if finding else [],
+            "rationale": str(finding.get("rationale") or "") if finding else "",
+        })
+    return hypotheses
 
 
 class TaskRepository:
@@ -215,7 +310,7 @@ class TaskRepository:
             session.commit()
             return True
 
-    # ------------------------------------------------------------ 报告
+    # ------------------------------------------------------------ 报告与证据
     def save_report(self, task_id: str, report: Report,
                     meta: dict[str, Any] | None = None) -> None:
         payload = report_payload(report)
@@ -226,13 +321,37 @@ class TaskRepository:
                 claims_json=payload["claims"],
                 findings_json=payload["findings"],
                 open_claim_ids_json=payload["open_claim_ids"],
+                timeline_json=payload["timeline"],
+                recommendations_json=payload["recommendations"],
+                limitations_json=payload["limitations"],
                 meta_json=meta,
             ))
+            for position, evidence in enumerate(payload["evidence"]):
+                session.add(EvidenceRecord(
+                    task_id=task_id,
+                    evidence_id=evidence["evidence_id"],
+                    position=position,
+                    source=evidence["source"],
+                    observation=evidence["observation"],
+                    claim_id=evidence["claim_id"],
+                    stance=evidence["stance"],
+                    query_text=evidence["query"],
+                    time_range=evidence["time_range"],
+                    raw_ref=evidence["raw_ref"],
+                ))
             session.add(TaskEvent(
                 task_id=task_id, event_type="report_saved",
                 payload={"root_cause_id": report.root_cause_id},
             ))
             session.commit()
+
+    def list_evidence(self, task_id: str) -> list[dict[str, Any]]:
+        with self._sf() as session:
+            rows = session.scalars(
+                select(EvidenceRecord).where(EvidenceRecord.task_id == task_id)
+                .order_by(EvidenceRecord.position, EvidenceRecord.evidence_id)
+            ).all()
+            return [_evidence_dict(r) for r in rows]
 
     def get_report(self, task_id: str) -> dict[str, Any] | None:
         with self._sf() as session:
@@ -241,10 +360,42 @@ class TaskRepository:
             )
             if row is None:
                 return None
+            task = session.get(AgentTask, task_id)
+            executions = session.scalars(
+                select(ToolExecution).where(ToolExecution.task_id == task_id)
+                .order_by(ToolExecution.started_at, ToolExecution.execution_id)
+            ).all()
+            evidence_rows = session.scalars(
+                select(EvidenceRecord).where(EvidenceRecord.task_id == task_id)
+                .order_by(EvidenceRecord.position, EvidenceRecord.evidence_id)
+            ).all()
+            claims = row.claims_json or []
+            findings = row.findings_json or []
+            open_claim_ids = row.open_claim_ids_json or []
             return {
-                "task_id": row.task_id, "service": row.service,
+                "task_id": row.task_id,
+                "service": row.service,
+                "incident_summary": {
+                    "task_id": row.task_id,
+                    "service": task.service if task else row.service,
+                    "environment": task.environment if task else "",
+                    "symptom": task.symptom if task else "",
+                    "status": task.status if task else None,
+                    "time_range": {
+                        "start": _iso(task.created_at) if task else None,
+                        "end": _iso(task.finished_at) if task else None,
+                    },
+                },
                 "root_cause_id": row.root_cause_id,
-                "claims": row.claims_json, "findings": row.findings_json,
-                "open_claim_ids": row.open_claim_ids_json, "meta": row.meta_json,
+                "timeline": row.timeline_json or [],
+                "findings": findings,
+                "hypotheses": _build_hypotheses(claims, findings, open_claim_ids),
+                "evidence": [_evidence_dict(e) for e in evidence_rows],
+                "recommendations": row.recommendations_json or [],
+                "limitations": row.limitations_json or [],
+                "execution_trace": [_execution_trace_dict(e) for e in executions],
+                "claims": claims,
+                "open_claim_ids": open_claim_ids,
+                "meta": row.meta_json,
                 "created_at": _iso(row.created_at),
             }

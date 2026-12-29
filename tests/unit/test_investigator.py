@@ -165,6 +165,39 @@ async def test_valid_report_passes_without_any_repair():
     assert client.seen[1][1] is not None
 
 
+async def test_report_parses_extended_fields_and_evidence_metadata():
+    report = json.loads(json.dumps(GOOD_REPORT, ensure_ascii=False))
+    report["evidence"][0].update({
+        "query": "service=order-service, level=ERROR",
+        "time_range": "10:00-10:10",
+        "raw_ref": "exec_0001",
+    })
+    report["timeline"] = [{"ts": "10:08", "event": "connection refused to redis"}]
+    report["recommendations"] = [{
+        "action": "检查 Redis 连接", "expected_effect": "恢复缓存访问",
+        "risk": "低", "rollback": "回滚配置",
+    }]
+    report["limitations"] = ["未采集到网络层指标"]
+
+    inv, _ = make_investigator([
+        text(CLAIMS_JSON),
+        text(json.dumps(report, ensure_ascii=False)),
+    ])
+    result = await inv.run("order-service 5xx 升高")
+
+    assert result.stopped_by == "validated"
+    assert result.report is not None
+    assert result.report.evidence[0].query == "service=order-service, level=ERROR"
+    assert result.report.evidence[0].time_range == "10:00-10:10"
+    assert result.report.evidence[0].raw_ref == "exec_0001"
+    assert result.report.timeline == (
+        {"ts": "10:08", "event": "connection refused to redis"},
+    )
+    assert result.report.recommendations[0]["action"] == "检查 Redis 连接"
+    assert result.report.recommendations[0]["rollback"] == "回滚配置"
+    assert result.report.limitations == ("未采集到网络层指标",)
+
+
 async def test_model_is_told_target_service_in_question():
     """模型必须知道目标服务名 —— 否则它会猜服务名，把预算烧在 NO_DATA 上。"""
     inv, client = make_investigator([

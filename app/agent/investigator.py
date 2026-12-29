@@ -66,14 +66,24 @@ REPORT_RULES = """
   "evidence": [
     {"evidence_id": "E1", "source": "工具名",
      "observation": "只写工具返回的原始事实，不要写判断",
-     "claim_id": "C1", "stance": "supports 或 refutes"}
+     "claim_id": "C1", "stance": "supports 或 refutes",
+     "query": "查询条件，如 service=seatflow, metric=error_rate, window=10m",
+     "time_range": "证据覆盖的时间范围", "raw_ref": "原始数据引用，如 execution_id"}
   ],
   "findings": [
     {"claim_id": "C1", "verdict": "accept 或 reject", "evidence_ids": ["E1"],
      "confidence": "high 或 medium 或 low", "rationale": "为什么采信或否掉这个说法"}
   ],
   "root_cause_id": "C1 或 null",
-  "open_claim_ids": []
+  "open_claim_ids": [],
+  "timeline": [
+    {"ts": "时间", "event": "按时间排序的异常、日志、指标变化或部署事件"}
+  ],
+  "recommendations": [
+    {"action": "建议操作", "expected_effect": "预期效果",
+     "risk": "风险", "rollback": "回滚思路"}
+  ],
+  "limitations": ["数据缺失、工具不可用或无法验证的假设"]
 }
 硬性规则：
 - 每个候选说法都要出现在 findings 或 open_claim_ids 里，一条都不能漏。
@@ -86,6 +96,7 @@ REPORT_RULES = """
   并在 rationale 里说明为何仍这样裁决（比如否掉了 C4 但有人支持过它）。
 - root_cause_id 必须是一个 verdict=accept 的说法编号，没查出来就填 null。
 - evidence_id 从 E1 起编号，不得引用不存在的编号。
+- timeline、recommendations、limitations 没有内容时输出空数组；不要编造没查到的数据。
 """
 
 
@@ -122,6 +133,45 @@ def _strip_fence(text: str) -> str:
     if t.rstrip().endswith("```"):
         t = t.rstrip()[:-3]
     return t.strip()
+
+
+def _parse_timeline(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    items: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        event = str(item.get("event") or item.get("description") or "").strip()
+        ts = str(item.get("ts") or item.get("time") or "").strip()
+        if event or ts:
+            items.append({"ts": ts, "event": event})
+    return tuple(items)
+
+
+def _parse_recommendations(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    items: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "").strip()
+        if not action:
+            continue
+        items.append({
+            "action": action,
+            "expected_effect": str(item.get("expected_effect") or "").strip(),
+            "risk": str(item.get("risk") or "").strip(),
+            "rollback": str(item.get("rollback") or "").strip(),
+        })
+    return tuple(items)
+
+
+def _parse_limitations(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(item).strip() for item in raw if str(item).strip())
 
 
 @dataclass
@@ -256,6 +306,9 @@ class Investigator:
                     observation=str(item["observation"]),
                     claim_id=str(item["claim_id"]),
                     stance=Stance(item["stance"]),
+                    query=str(item.get("query") or ""),
+                    time_range=str(item.get("time_range") or ""),
+                    raw_ref=str(item.get("raw_ref") or ""),
                 ))
             except (KeyError, ValueError, TypeError) as exc:
                 errors.append(f"evidence[{i}] 格式不对：{exc}")
@@ -286,6 +339,10 @@ class Investigator:
             root_cause_id=obj.get("root_cause_id"),
             findings=tuple(findings),
             open_claim_ids=tuple(str(c) for c in (obj.get("open_claim_ids") or [])),
+            evidence=tuple(evidence),
+            timeline=_parse_timeline(obj.get("timeline")),
+            recommendations=_parse_recommendations(obj.get("recommendations")),
+            limitations=_parse_limitations(obj.get("limitations")),
         )
         return report, validate(report, evidence)
 

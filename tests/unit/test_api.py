@@ -31,7 +31,9 @@ CLAIMS = json.dumps({"claims": ["根因是 Redis 不可达"]}, ensure_ascii=Fals
 REPORT = {
     "evidence": [
         {"evidence_id": "E1", "source": "echo", "observation": "redis connection refused",
-         "claim_id": "C1", "stance": "supports"},
+         "claim_id": "C1", "stance": "supports",
+         "query": "service=order-service", "time_range": "最近 10 分钟",
+         "raw_ref": "exec_0001"},
     ],
     "findings": [
         {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
@@ -39,6 +41,12 @@ REPORT = {
     ],
     "root_cause_id": "C1",
     "open_claim_ids": [],
+    "timeline": [{"ts": "10:08", "event": "redis connection refused"}],
+    "recommendations": [
+        {"action": "检查 Redis 连接", "expected_effect": "恢复缓存访问",
+         "risk": "低", "rollback": "回滚配置"},
+    ],
+    "limitations": ["未检查网络层"],
 }
 
 
@@ -195,6 +203,24 @@ def test_create_incident_runs_in_background_and_results_are_queryable():
         assert report["root_cause_id"] == "C1"
         assert report["findings"][0]["claim_id"] == "C1"
         assert report["meta"]["stopped_by"] == "validated"
+        assert report["incident_summary"]["service"] == "order-service"
+        assert report["incident_summary"]["environment"] == "local"
+        assert report["incident_summary"]["symptom"] == "5xx 升高"
+        assert report["incident_summary"]["time_range"]["start"] is not None
+        assert report["timeline"] == [{"ts": "10:08", "event": "redis connection refused"}]
+        assert report["recommendations"][0]["action"] == "检查 Redis 连接"
+        assert report["limitations"] == ["未检查网络层"]
+        assert report["hypotheses"][0]["status"] == "accepted"
+        assert report["hypotheses"][0]["evidence_ids"] == ["E1"]
+        assert report["evidence"][0]["evidence_id"] == "E1"
+        assert report["evidence"][0]["query"] == "service=order-service"
+        assert report["execution_trace"][0]["tool_name"] == "echo"
+        assert report["execution_trace"][0]["arguments"] == {"service": "order-service"}
+
+        evidence = client.get(f"/api/v1/incidents/{task_id}/evidence").json()
+        assert [e["evidence_id"] for e in evidence] == ["E1"]
+        assert evidence[0]["raw_ref"] == "exec_0001"
+        assert evidence[0]["time_range"] == "最近 10 分钟"
 
         executions = client.get(f"/api/v1/incidents/{task_id}/executions").json()
         assert [e["execution_id"] for e in executions] == ["exec_0001"]
@@ -216,6 +242,7 @@ def test_unknown_task_and_invalid_request():
         assert client.post("/api/v1/incidents/task_nope/cancel").status_code == 404
         assert client.get("/api/v1/incidents/task_nope/report").status_code == 404
         assert client.get("/api/v1/incidents/task_nope/executions").status_code == 404
+        assert client.get("/api/v1/incidents/task_nope/evidence").status_code == 404
 
 
 def test_cancel_rejects_finished_task_and_flips_running_control():

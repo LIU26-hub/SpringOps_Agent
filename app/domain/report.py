@@ -12,8 +12,9 @@ high / medium / low 逼着人说清"我是有把握、还是将就、还是猜"�
 抛异常会让整次调查白跑；返回清单则能原样塞回对话里。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from app.domain.evidence import Claim, Evidence, Stance
 
@@ -78,6 +79,18 @@ class Report:
     这一步是「打架」的落脚点。有矛盾不丢人，瞒着矛盾才丢人。
     第 4 周的续跑逻辑就看这个字段决定要不要再问一轮。
     """
+
+    evidence: tuple[Evidence, ...] = ()
+    """最终报告引用的证据原文，持久化后供 /evidence 接口查询。"""
+
+    timeline: tuple[dict[str, Any], ...] = ()
+    """按时间排序的异常、日志、指标变化和部署事件。"""
+
+    recommendations: tuple[dict[str, Any], ...] = ()
+    """建议操作及其预期效果、风险和回滚思路。"""
+
+    limitations: tuple[str, ...] = ()
+    """数据缺失、工具不可用或无法验证的假设。"""
 
 
 def validate(report: Report, evidence: list[Evidence]) -> list[str]:

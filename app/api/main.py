@@ -8,6 +8,7 @@
   POST /api/v1/incidents/{taskId}/cancel  取消任务（踩 TaskControl 的取消开关）
   GET  /api/v1/incidents/{taskId}/events  状态变化和审计事件
   GET  /api/v1/incidents/{taskId}/executions  每条工具调用记录（exec_xxx）
+  GET  /api/v1/incidents/{taskId}/evidence    报告引用的证据列表
   GET  /api/v1/incidents/{taskId}/report  诊断报告
   GET  /health/live, /health/ready        存活 / 就绪探针
 
@@ -244,6 +245,12 @@ def create_app(engine=None,
         if repo().get_task(task_id) is None:
             raise HTTPException(status_code=404, detail="任务不存在")
         return repo().list_executions(task_id)
+
+    @app.get("/api/v1/incidents/{task_id}/evidence")
+    def list_evidence(task_id: str) -> list[dict[str, Any]]:
+        if repo().get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return repo().list_evidence(task_id)
 
     @app.get("/api/v1/incidents/{task_id}/report")
     def get_report(task_id: str) -> dict[str, Any]:
