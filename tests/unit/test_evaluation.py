@@ -57,6 +57,13 @@ def test_cases_are_well_formed():
     for case in CASES:
         assert case.symptom and case.expected_root_cause_terms
         assert case.expected_evidence_terms
+        assert case.forbidden_conclusions, f"{case.case_id}: 缺少禁止结论"
+        for bad in case.forbidden_conclusions:
+            low = bad.lower()
+            assert not any(
+                term.lower() in low or low in term.lower()
+                for term in case.expected_root_cause_terms
+            ), f"{case.case_id}: 禁止结论 {bad!r} 与预期根因词重叠"
         assert (case.service, "error_rate") in case.metrics or any(
             s == case.service for s, _ in case.metrics)
         assert case.logs.get(case.service)
@@ -102,6 +109,8 @@ async def test_run_case_scores_hit_with_full_evidence_coverage():
     assert row.root_cause_id == "C1"
     assert row.root_cause_claim == "根因是 Redis 不可达"
     assert row.evidence_coverage == 1.0
+    assert row.forbidden_conclusion_hit is False
+    assert row.forbidden_conclusion_matches == ()
     assert row.tool_calls == 1
     assert row.tokens == 150                        # 3 次模型调用 * 50
     assert row.stopped_by == "validated"
@@ -138,9 +147,11 @@ async def test_no_report_counts_as_failure_not_skipped():
     assert row.evidence_coverage == 0.0
     assert row.tool_calls == 0
     assert row.stopped_by == "claims_failed"
+    assert row.forbidden_conclusion_hit is False
     summary = summarize([row])
     assert summary["task_success_rate"] == 0.0
     assert summary["root_cause_accuracy"] == 0.0
+    assert summary["forbidden_conclusion_rate"] == 0.0
 
 
 async def test_run_suite_aggregates_metrics_across_cases():
@@ -157,9 +168,62 @@ async def test_run_suite_aggregates_metrics_across_cases():
     assert summary["task_success_rate"] == 1.0
     assert summary["root_cause_accuracy"] == 1.0
     assert summary["evidence_coverage"] == 0.75      # (1.0 + 0.5) / 2
+    assert summary["forbidden_conclusion_rate"] == 0.0
     assert summary["avg_tool_calls"] == 1.0
     assert summary["avg_tokens"] == 150.0
     assert summarize([]) == {"cases": 0}
+
+
+async def test_forbidden_conclusion_hit_is_flagged_and_aggregated():
+    """采信了禁止结论 -> 单案例标记命中，汇总负向指标上升。"""
+    case = next(c for c in CASES if c.case_id == "high_latency_thread_pool")
+    forbidden = case.forbidden_conclusions[0]
+    row = await run_case(case, ScriptedClient(scripted_report(
+        case, f"根因是{forbidden}导致请求超时",
+        "RejectedExecutionException thread pool",
+    )))
+
+    assert row.structure_ok is True
+    assert row.root_cause_hit is False
+    assert row.forbidden_conclusion_hit is True
+    assert row.forbidden_conclusion_matches == (forbidden,)
+    summary = summarize([row])
+    assert summary["forbidden_conclusion_rate"] == 1.0
+
+
+async def test_forbidden_term_in_rejected_claim_and_rationale_is_not_penalized():
+    """只在被否掉的说法或 rationale 里提到禁止词，不算采信禁止结论。"""
+    case = next(c for c in CASES if c.case_id == "high_latency_thread_pool")
+    forbidden = case.forbidden_conclusions[0]
+    claims = json.dumps(
+        {"claims": ["Tomcat 线程池被慢请求占满", f"{forbidden}导致请求变慢"]},
+        ensure_ascii=False,
+    )
+    report = json.dumps({
+        "evidence": [
+            {"evidence_id": "E1", "source": "query_logs",
+             "observation": "RejectedExecutionException thread pool",
+             "claim_id": "C1", "stance": "supports"},
+            {"evidence_id": "E2", "source": "query_logs",
+             "observation": "no db pool evidence",
+             "claim_id": "C2", "stance": "refutes"},
+        ],
+        "findings": [
+            {"claim_id": "C1", "verdict": "accept", "evidence_ids": ["E1"],
+             "confidence": "high", "rationale": f"不是{forbidden}"},
+            {"claim_id": "C2", "verdict": "reject", "evidence_ids": ["E2"],
+             "confidence": "medium", "rationale": ""},
+        ],
+        "root_cause_id": "C1",
+        "open_claim_ids": [],
+    }, ensure_ascii=False)
+    row = await run_case(case, ScriptedClient([text(claims), text(report)]))
+
+    assert row.structure_ok is True
+    assert row.root_cause_hit is True
+    assert row.forbidden_conclusion_hit is False
+    assert row.forbidden_conclusion_matches == ()
+    assert summarize([row])["forbidden_conclusion_rate"] == 0.0
 
 
 def test_build_investigator_uses_case_specific_dataset():

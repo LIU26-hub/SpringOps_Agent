@@ -28,6 +28,8 @@ class EvalCase:
     logs: dict[str, list[dict[str, Any]]]
     expected_root_cause_terms: tuple[str, ...]
     expected_evidence_terms: tuple[str, ...]
+    forbidden_conclusions: tuple[str, ...] = ()
+    """明确禁止得出的结论关键词：报告采信的说法命中任意一项即记负向分。"""
     deployments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     git_changes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
@@ -55,6 +57,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("redis",),
         expected_evidence_terms=("Connection refused",),
+        forbidden_conclusions=("数据库连接池耗尽", "慢查询", "OOM 重启", "线程池队列满"),
     ),
     # ------------------------------------------------------------ 数据库慢查询
     EvalCase(
@@ -78,6 +81,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("慢查询", "slow query", "数据库"),
         expected_evidence_terms=("slow query", "timed out"),
+        forbidden_conclusions=("Redis 连接被拒绝", "Full GC 停顿", "线程池队列满", "发布回归"),
     ),
     # ------------------------------------------------------------ 错误率升高：NPE 重启
     EvalCase(
@@ -102,6 +106,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("空指针", "NullPointerException", "NPE"),
         expected_evidence_terms=("NullPointerException",),
+        forbidden_conclusions=("OOM 重启", "Full GC 停顿", "数据库连接池耗尽", "发布回归"),
     ),
     # ------------------------------------------------------------ 数据库连接池耗尽
     EvalCase(
@@ -127,6 +132,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("连接池", "HikariPool", "获取连接"),
         expected_evidence_terms=("Connection is not available", "timed out"),
+        forbidden_conclusions=("Redis 连接被拒绝", "Full GC 停顿", "线程池队列满", "发布回归"),
     ),
     # ------------------------------------------------------------ 部署回归：新版本缺陷
     EvalCase(
@@ -166,6 +172,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("v2.4.0", "部署", "发布"),
         expected_evidence_terms=("v2.4.0", "IllegalArgumentException"),
+        forbidden_conclusions=("Redis 连接被拒绝", "数据库连接池耗尽", "Full GC 停顿", "OOM 重启"),
     ),
     # ------------------------------------------------------------ 部署回归：配置阈值改动
     EvalCase(
@@ -204,6 +211,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("v3.1.0", "500ms", "超时配置"),
         expected_evidence_terms=("v3.1.0", "ReadTimeoutException"),
+        forbidden_conclusions=("数据库连接池耗尽", "Full GC 停顿", "Redis 连接被拒绝", "线程池队列满"),
     ),
     # ------------------------------------------------------------ 高延迟：GC 停顿
     EvalCase(
@@ -228,6 +236,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("GC", "垃圾回收", "Full GC"),
         expected_evidence_terms=("Full GC", "GC overhead"),
+        forbidden_conclusions=("数据库连接池耗尽", "Redis 连接被拒绝", "线程池队列满", "发布回归"),
     ),
     # ------------------------------------------------------------ 高延迟：线程池耗尽
     EvalCase(
@@ -254,6 +263,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("线程池", "ThreadPool", "RejectedExecution"),
         expected_evidence_terms=("RejectedExecutionException", "thread pool"),
+        forbidden_conclusions=("数据库连接池耗尽", "Full GC 停顿", "Redis 连接被拒绝", "发布回归"),
     ),
     # ------------------------------------------------------------ CPU 升高：低效正则
     EvalCase(
@@ -280,6 +290,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("正则", "regex", "SearchQueryParser"),
         expected_evidence_terms=("regex", "Request queue full"),
+        forbidden_conclusions=("Full GC 停顿", "数据库连接池耗尽", "Redis 连接被拒绝", "OOM 重启"),
     ),
     # ------------------------------------------------------------ 消息积压：消费端死锁
     EvalCase(
@@ -303,6 +314,10 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("死锁", "deadlock", "数据库锁", "锁等待"),
         expected_evidence_terms=("deadlock", "fetch rate"),
+        forbidden_conclusions=(
+            "Redis 连接被拒绝", "下游 HTTP 超时", "OOM 重启", "线程池队列满",
+            "慢查询", "连接池耗尽",
+        ),
     ),
     # ------------------------------------------------------------ 错误率升高：OOM 重启
     EvalCase(
@@ -330,6 +345,7 @@ CASES: tuple[EvalCase, ...] = (
         },
         expected_root_cause_terms=("OutOfMemoryError", "OOM", "内存溢出"),
         expected_evidence_terms=("OutOfMemoryError", "heap"),
+        forbidden_conclusions=("数据库连接池耗尽", "Redis 连接被拒绝", "发布回归", "线程池队列满"),
     ),
     # ------------------------------------------------------------ 消息积压：毒消息重试
     EvalCase(
@@ -357,5 +373,6 @@ CASES: tuple[EvalCase, ...] = (
             "未捕获异常", "无限重试", "反复投递",
         ),
         expected_evidence_terms=("MessageProcessingException", "retried"),
+        forbidden_conclusions=("prefetch 配置错误", "max.poll.records 配置错误", "消费者实例下线", "OOM 重启"),
     ),
 )

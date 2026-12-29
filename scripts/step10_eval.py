@@ -50,7 +50,8 @@ async def main() -> None:
     for r in rows:
         print(f"{r.case_id:<16} 报告={r.structure_ok} 根因命中={r.root_cause_hit} "
               f"根因={r.root_cause_id}「{r.root_cause_claim}」 "
-              f"证据覆盖={r.evidence_coverage:.2f} 工具={r.tool_calls} "
+              f"证据覆盖={r.evidence_coverage:.2f} "
+              f"禁止结论命中={r.forbidden_conclusion_hit} 工具={r.tool_calls} "
               f"轮数={r.rounds} tokens={r.tokens} 耗时={r.duration_ms}ms "
               f"停止={r.stopped_by}")
 
