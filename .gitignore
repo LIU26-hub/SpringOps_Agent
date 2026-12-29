@@ -26,3 +26,7 @@ eval_results/
 .idea/
 .DS_Store
 Thumbs.db
+
+# --- Frontend ---
+frontend/node_modules/
+frontend/dist/
