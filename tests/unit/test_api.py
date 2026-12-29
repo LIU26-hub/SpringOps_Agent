@@ -2,19 +2,29 @@
 
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
 from app.agent.investigator import Investigator
 from app.agent.llm_client import LLMResponse, ToolCall
-from app.api.main import create_app
+from app.api.main import (
+    create_app,
+    default_investigator,
+    default_registry,
+)
 from app.domain.enums import TaskStatus, ToolStatus
 from app.harness.budget import ExecutionBudget
 from app.harness.task_control import TaskControl
 from app.harness.tool_registry import ToolRegistry
 from app.persistence.db import Base
-from app.tools.base import AgentTool, ToolResult
+from app.tools.base import AgentTool, MockMetricsTool, ToolResult
+from app.tools.deploy_tool import MockDeploymentTool
+from app.tools.git_tool import GitChangesTool, MockGitTool
+from app.tools.loki_tool import LokiLogTool
+from app.tools.mock_log_tool import MockLogTool
+from app.tools.prometheus_tool import PrometheusMetricsTool
 
 CLAIMS = json.dumps({"claims": ["根因是 Redis 不可达"]}, ensure_ascii=False)
 
@@ -83,11 +93,83 @@ def scripted_factory(task_id, repo, control):
     )
 
 
-def make_app(factory=None):
+def make_engine():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
                            poolclass=StaticPool)
     Base.metadata.create_all(engine)
-    return create_app(engine=engine, investigator_factory=factory or scripted_factory)
+    return engine
+
+
+def make_app(factory=None, tool_source="mock"):
+    return create_app(
+        engine=make_engine(),
+        investigator_factory=factory or scripted_factory,
+        tool_source=tool_source,
+    )
+
+
+def test_default_registry_switches_between_mock_and_real(monkeypatch):
+    mock = default_registry("mock")
+    assert isinstance(mock.lookup("query_metrics"), MockMetricsTool)
+    assert isinstance(mock.lookup("query_logs"), MockLogTool)
+    assert isinstance(mock.lookup("query_deployments"), MockDeploymentTool)
+    assert isinstance(mock.lookup("query_git_changes"), MockGitTool)
+
+    monkeypatch.setenv("PROMETHEUS_URL", "http://prom.example:9090")
+    monkeypatch.setenv("LOKI_URL", "http://loki.example:3100")
+    monkeypatch.setenv("PROMETHEUS_SERVICES", "seatflow")
+    monkeypatch.setenv("LOKI_CONTAINER_MAP", "seatflow=seatflow-app")
+    monkeypatch.setenv("GIT_REPO_ALLOWLIST", "seatflow=D:/repos/seatflow")
+    real = default_registry("real")
+    metrics = real.lookup("query_metrics")
+    logs = real.lookup("query_logs")
+    git = real.lookup("query_git_changes")
+    assert isinstance(metrics, PrometheusMetricsTool)
+    assert metrics.base_url == "http://prom.example:9090"
+    assert metrics.services == ("seatflow",)
+    assert isinstance(logs, LokiLogTool)
+    assert logs.base_url == "http://loki.example:3100"
+    assert logs.services == {"seatflow": "seatflow-app"}
+    assert isinstance(git, GitChangesTool)
+    assert git.repo_map == {"seatflow": "D:/repos/seatflow"}
+    assert isinstance(real.lookup("query_deployments"), MockDeploymentTool)
+
+
+def test_create_app_reads_tool_source_from_env(monkeypatch):
+    monkeypatch.setenv("TOOL_SOURCE", "real")
+    monkeypatch.setenv("PROMETHEUS_URL", "http://prom.example:9090")
+    monkeypatch.setenv("LOKI_URL", "http://loki.example:3100")
+    monkeypatch.setenv("GIT_REPO_ALLOWLIST", "seatflow=D:/repos/seatflow")
+
+    app = create_app(engine=make_engine(), investigator_factory=scripted_factory)
+
+    assert app.state.tool_source == "real"
+    assert isinstance(app.state.registry.lookup("query_metrics"), PrometheusMetricsTool)
+    assert isinstance(app.state.registry.lookup("query_logs"), LokiLogTool)
+    assert isinstance(app.state.registry.lookup("query_git_changes"), GitChangesTool)
+
+
+def test_unknown_tool_source_is_rejected(monkeypatch):
+    with pytest.raises(ValueError, match="TOOL_SOURCE"):
+        default_registry("unknown")
+    monkeypatch.setenv("TOOL_SOURCE", "grpc")
+    with pytest.raises(ValueError, match="TOOL_SOURCE"):
+        create_app(engine=make_engine(), investigator_factory=scripted_factory)
+
+
+def test_default_investigator_uses_provided_registry(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.main.LLMClient.from_env",
+        classmethod(lambda cls: ScriptedClient([])),
+    )
+    registry = ToolRegistry()
+    registry.register(EchoTool())
+
+    investigator = default_investigator(
+        "task_x", None, TaskControl(), registry=registry
+    )
+
+    assert investigator.registry is registry
 
 
 def test_create_incident_runs_in_background_and_results_are_queryable():

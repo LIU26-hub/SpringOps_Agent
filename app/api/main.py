@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from app.agent.investigator import InvestigationResult, Investigator
 from app.agent.llm_client import LLMClient
 from app.domain.enums import ExecutionStatus, TaskStatus
+from app.evaluation.real_env import RealEnvConfig, build_real_registry
 from app.harness.budget import ExecutionBudget
 from app.harness.policy_engine import PolicyEngine
 from app.harness.recovery import RecoveryManager
@@ -42,6 +43,10 @@ from app.tools.demo_data import DEMO_DEPLOYMENTS, DEMO_GIT_CHANGES, DEMO_LOGS, D
 from app.tools.deploy_tool import MockDeploymentTool
 from app.tools.git_tool import MockGitTool
 from app.tools.mock_log_tool import MockLogTool
+
+TOOL_SOURCE_MOCK = "mock"
+TOOL_SOURCE_REAL = "real"
+TOOL_SOURCES = (TOOL_SOURCE_MOCK, TOOL_SOURCE_REAL)
 
 load_dotenv()
 
@@ -67,7 +72,22 @@ class CreateIncidentResponse(BaseModel):
     status: str
 
 
-def default_registry() -> ToolRegistry:
+def normalize_tool_source(raw: str | None) -> str:
+    source = (raw or TOOL_SOURCE_MOCK).strip().lower() or TOOL_SOURCE_MOCK
+    if source not in TOOL_SOURCES:
+        raise ValueError(
+            f"TOOL_SOURCE 只能是 {' 或 '.join(TOOL_SOURCES)}，当前为：{source!r}"
+        )
+    return source
+
+
+def default_registry(tool_source: str | None = None) -> ToolRegistry:
+    source = normalize_tool_source(
+        tool_source if tool_source is not None else os.getenv("TOOL_SOURCE")
+    )
+    if source == TOOL_SOURCE_REAL:
+        return build_real_registry(RealEnvConfig.from_env())
+
     registry = ToolRegistry()
     registry.register(MockMetricsTool(dataset=DEMO_METRICS))
     registry.register(MockLogTool(dataset=DEMO_LOGS))
@@ -76,10 +96,16 @@ def default_registry() -> ToolRegistry:
     return registry
 
 
-def default_investigator(task_id: str, repo: TaskRepository, control: TaskControl) -> Investigator:
+def default_investigator(
+    task_id: str,
+    repo: TaskRepository,
+    control: TaskControl,
+    *,
+    registry: ToolRegistry | None = None,
+) -> Investigator:
     return Investigator(
         client=LLMClient.from_env(),
-        registry=default_registry(),
+        registry=registry or default_registry(),
         budget=ExecutionBudget.from_env(),
         max_continuations=1,
         policy=PolicyEngine.of(
@@ -113,7 +139,13 @@ def result_meta(result: InvestigationResult) -> dict[str, Any]:
 
 
 def create_app(engine=None,
-               investigator_factory: InvestigatorFactory | None = None) -> FastAPI:
+               investigator_factory: InvestigatorFactory | None = None,
+               tool_source: str | None = None) -> FastAPI:
+    source = normalize_tool_source(
+        tool_source if tool_source is not None else os.getenv("TOOL_SOURCE")
+    )
+    registry = default_registry(source)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         eng = engine or make_engine()
@@ -121,7 +153,7 @@ def create_app(engine=None,
         app.state.repo = r
         # 启动先收尾上一个进程留下的半截任务；恢复失败不拦服务启动（/health/ready 会暴露库问题）
         try:
-            app.state.recovery = await RecoveryManager(default_registry(), r).recover()
+            app.state.recovery = await RecoveryManager(registry, r).recover()
         except Exception as exc:  # noqa: BLE001
             app.state.recovery = None
             logger.warning("启动恢复失败：%s: %s", type(exc).__name__, exc)
@@ -129,7 +161,13 @@ def create_app(engine=None,
 
     app = FastAPI(title="SpringOps Agent", lifespan=lifespan)
     app.state.controls = {}
-    factory: InvestigatorFactory = investigator_factory or default_investigator
+    app.state.tool_source = source
+    app.state.registry = registry
+    if investigator_factory is None:
+        def factory(task_id: str, repo: TaskRepository, control: TaskControl) -> Investigator:
+            return default_investigator(task_id, repo, control, registry=registry)
+    else:
+        factory = investigator_factory
 
     def repo() -> TaskRepository:
         return app.state.repo
